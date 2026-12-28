@@ -870,3 +870,44 @@ func TestCryptexDirStaysInRoot(t *testing.T) {
 		}
 	}
 }
+
+// What the app's test reads (tests/host/FirmwareProfileTest.java) is what inspect prints.
+// FWPREP_UPDATE=1 writes it again.
+func TestInspectJSONIsWhatTheAppReads(t *testing.T) {
+	f := fakePhone()
+	f.products = append(f.products, "iPhone15,2")
+	other := f.ids[0]
+	other.product, other.board = "iPhone15,2", "d73ap"
+	f.ids = append(f.ids, other)
+	in, err := f.inspect(t, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range in.Profiles {
+		p.Archive.Size = 1 // the archive's own depends on Go's compressor
+	}
+	got, err := json.MarshalIndent(in, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = append(got, '\n')
+	path := os.Getenv("FWPREP_INSPECT_JSON")
+	if path == "" {
+		path = "../../tests/host/data/inspect.json"
+	}
+	if os.Getenv("FWPREP_UPDATE") != "" {
+		if err := os.WriteFile(path, got, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		t.Skip("not beside the repository (with-apfs.sh): give FWPREP_INSPECT_JSON")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("inspect prints\n%s", got)
+	}
+}

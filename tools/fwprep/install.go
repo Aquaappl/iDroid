@@ -514,7 +514,8 @@ func install(args []string) (result error) {
 		switch {
 		case fw.ota != "" && info.Size() == fw.otaSize:
 			src.open = func(name string) (*image, error) { return openImageSource(img(name), source, info.Size()) }
-		case ok && fw.ota == "" && info.Size() == fw.ipswSize && *variant == "" && *board == "":
+		case ok && fw.ota == "" && info.Size() == fw.ipswSize && *variant == "" &&
+			(*board == "" || strings.Contains(fw.deviceTree, "."+strings.ToLower(*board)+".")):
 			// A known firmware is read as it always was. What its metadata says besides is
 			// taken along, and is not needed.
 			if src.open, err = openLocal(source, fw, img, treePath); err == nil {
