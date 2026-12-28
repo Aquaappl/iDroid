@@ -101,6 +101,10 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
 6. **Launchd jobs (`fwprep job`).** Registers iDroid's own guest daemons into the firmware's
    `launchd` job cache (`/System/Library/xpc/launchd.plist`).
 
+An IPSW of a build that is not the app's download goes through the same steps, by what its
+own metadata and volumes say ([Firmware versions](version-independence.md)). In the app, each
+such build is an installation of its own (`Installations.java`).
+
 `fwprep install` reports each completed step's elapsed time on stderr. These timings appear
 in the CI install log and in the app's `fwprep.log`. Download and first boot are separate.
 
