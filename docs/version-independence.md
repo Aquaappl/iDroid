@@ -1,6 +1,11 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Firmware versions: what depends on them, and how
 
+**Scope: iOS 27.0 and later**, and the other systems of that year. 27.2.1 (24B156) is the
+regression baseline. iOS 26 and earlier are out of scope and refused: iDroid's own programs
+inside the guest are built for 27.0 (`oldestRelease` in `compat.go`). There is no upper end. A
+later release is judged by what it has, and is unverified until it was tested.
+
 iDroid was made with one build for each device. This page lists what in the repository goes by
 an iOS version, a build or a device, how each of those can be found out instead, and what is
 done about it. Line numbers are left out where a name finds the place.
@@ -36,14 +41,28 @@ the table against it.
 kept profile of an older schema, a damaged one, or none (every root installed before) is made
 again from the root itself. One of a newer schema is left alone and is an error to read.
 
-**What an install does not do.** It does not touch the working root until the images have been
-opened and found usable. A complete root it replaces is kept as `ROOT.previous` until the new
-one is complete, and is back after a failure, a signal, or a kill (at the next install).
+**What an install does not touch.** The images are opened and found usable before anything is
+written. A complete root it replaces is kept as `ROOT.previous` until the new one is complete,
+and is back after a failure, a signal, or a kill (at the next install).
+
+- *A stop* (SIGINT, SIGTERM) ends the step under way as a failure would. Its workers have ended
+  when the step returns, and only then does the installer, on its one way out, put the old root
+  back and write the report.
+- *Only its own leftovers are deleted.* `.idroid-installing` is in a root from before the first
+  file until it is complete and flushed. A directory with files that has neither that mark nor
+  both of a complete root's is left as it is, and the install ends with `unrecognized-root`.
+- *Only what was confirmed is installed.* `inspect` gives a profile's `archive.fingerprint`: of
+  the manifest, the BuildIdentity chosen, the model, board and build, and the sizes and CRCs of
+  the members it names. `install -expect` refuses an archive with another
+  (`firmware-changed`). The app always passes it.
 
 **Installations.** In the app, a device's first system stays where it was (`files/` for the
 phone). Another build is `installs/BUILD/` in the device's directory, with its own root, Data
 volume, disk, settings files, sockets and logs. `Installations.java` says which one the device
-is now, and `Device.home` gives its directory. Android's own settings for the app (its
+is now, and `Device.home` gives its directory. An import goes straight to its place while the
+app stays the system it is, so there is nothing to put back when it fails, is cancelled, or the
+app is ended. An installation can be chosen only once it has a system. What an import that did
+not end left is deleted by the next one. Android's own settings for the app (its
 SharedPreferences) are shared by all of them.
 
 ## Status words
@@ -71,7 +90,8 @@ time, **4** needs code of its own for a version, **5** not possible now.
 | Image format: AEA, UDIF, plain APFS; stored or compressed | `image.go`, `ipsw.go` | 2 | Told from the image. An encrypted disk image (iOS 9 and older) is refused, not decrypted |
 | Cryptex or none, where it goes | `install.go` | 1, 2 | The manifest's components. The place is where the System volume's link points |
 | Shared cache's place | `install.go`, `loader.cpp` `shared_cache_dir` | 2 | Looked for in the cryptex, then on the System volume |
-| Slide info | `cache.go` `slidePointers` | 2, 4 | v5, and v3 (added). Another is refused before anything is written |
+| Slide info | `cache.go` `applySlideV5` | 2, 4 | v5. Another is refused before anything is written |
+| Guest components' minimum iOS | `scripts/build-*.sh`: `-miphoneos-version-min=27.0` | 1 | The capability `guest-components`: older releases are refused |
 | Code patches at fixed addresses | `cache.go` `codePatches` | 2, 4 | Made in known caches, and in another only where every one of them fits. Otherwise none, where the install used to fail |
 | System version and build | `identity.go`, `bsd_sysctl.cpp` | 1 | From the root's SystemVersion.plist. A phone's root of another build used to answer 27.2.1 (24B156) |
 | Darwin release and version | `bsd_sysctl.cpp`, `registry.go` `IOKitBuildVersion` | 2 | From the kernel in the IPSW: `kern_version` in the identity file. The app's own download has no kernel, so those builds answer as before |
@@ -82,7 +102,6 @@ time, **4** needs code of its own for a version, **5** not possible now.
 | Dependency | Where | Class | What it means, and what to do |
 | --- | --- | --- | --- |
 | iDroid's fixes to iOS's own code | `cache.go` `codePatches` (about 50) | 4 | They are instructions for one cache. Without them another build **needs GPU rendering** (the window server's CPU path is a patch), and has the bugs they fix: wallpapers saved as HEIC, posters, App Library search, AirPlay audio. *Next:* find each target by the function's symbol or Objective-C method and check the code around it, as `macHFPDelay` does |
-| Guest components' minimum iOS | `scripts/build-*.sh`: `-miphoneos-version-min=27.0` for audio, cellular and AirPlay | 4 | On iOS 26 and older these may not load. The installer's daemon also writes the `home-ready` file, so where it does not run the app cannot see the Home Screen. *Next:* build for 16.0 where the SDK allows, and test each |
 | dyld's dynamic region | `loader.cpp` `make_dynamic_region` | 4 | Version 3 of the layout is written whatever dyld is there. Another version's dyld is likely to stop at launch. *Next:* read the version from the firmware's dyld and refuse what is not written |
 | System calls, Mach traps, MIG routines | `kernel/`, `kernel/gen/` | 3, 4 | Darwin 27's. Numbers are kept between releases, but structures grow and routines are added. An unknown one is in the log (`--log missing`). The capability `kernel-interface` says when the release differs, and does not refuse it |
 | IOKit method and structure layouts | `iokit.cpp`, `iosurface.cpp`, `aks.h`, `wifi.cpp` | 3, 4 | The display swap already tells two layouts apart by size. *Next:* the same for the others, as a boot shows them |
@@ -105,7 +124,8 @@ time, **4** needs code of its own for a version, **5** not possible now.
 | What | Why |
 | --- | --- |
 | A shared cache that is not arm64e (iPhone X and older) | ikernel maps and patches arm64e caches only |
-| Encrypted system images (iOS 9 and older) | iDroid does not get around encryption |
+| iOS 26 and earlier | Out of scope, see above |
+| Encrypted system images | iDroid does not get around encryption |
 | A CPU-drawn screen on an unknown build | It is made by code patches for the known caches |
 
 ## What has been tried
@@ -114,33 +134,30 @@ Kept by hand from `fwprep report`. **Nothing below but the first row has run on 
 with Apple's files**: the machine this was written on had neither, so the rest is by tests on
 made-up firmwares (`profile_test.go`).
 
-| Firmware (iPhone14,7) | Inspect | Install | Boot | Status |
-| --- | --- | --- | --- | --- |
-| 27.2.1 (24B156) | not run since this change | not run since this change | worked before this change | verified |
-| Other 27.x | made-up only | made-up only | not tried | untested |
-| 26.x | made-up only | made-up only (slide info v5) | not tried | untested |
-| 18.x | made-up only | made-up only (slide info v5) | not tried | untested |
-| 17.x, 16.x | made-up only | made-up only (slide info v3) | not tried | untested |
-
-Which slide info a release really has is in its cache, and `inspect -deep` prints it. The rows
-above say which kind the tests had.
+| Firmware (iPhone14,7) | Inspect | Preparation | launchd | SpringBoard | Home Screen | Status |
+| --- | --- | --- | --- | --- | --- | --- |
+| 27.2.1 (24B156), baseline | not run since this change | not run since this change | before this change | before this change | before this change | verified |
+| Another 27.x, newer than 27.2.1 | made-up only | made-up only | not tried | not tried | not tried | unverified |
+| 28 and later | made-up only | not tried | not tried | not tried | not tried | unverified |
 
 ### To check with a real firmware
 
 1. 27.2.1 through the app's download, from an IPSW, and over an existing install. The profile
    must say `verified`, and nothing else may change.
-2. `inspect` on the IPSW of each row. Look for warnings about unknown components.
-3. `inspect -deep` on each: the shared cache's UUID, slide info and launchd's job cache.
-4. An install and a boot of the nearest other 27.x, with GPU rendering, then 26.x.
-5. Two installations of the phone: apps and data stay apart as the app switches.
-6. Killing the app in the middle of an install, and starting it again.
+2. **The next milestone:** a newer 27.x that is not in `knownBuilds`, on `iPhone14,7`, with GPU
+   rendering. `inspect -deep` first (the shared cache's UUID, slide info and launchd's job
+   cache), then an install and a boot. Fill in its row from `fwprep report`, each column for
+   itself.
+3. An import that fails, one that is cancelled, and one during which the app is killed. After
+   each the system from before opens, with its data.
+4. Two installations of the phone: apps and data stay apart as the app switches.
 
 ## Adding support for a new version
 
 A new build needs no change to be tried. When it does not work, the report names the stage.
 What it then needs goes where its kind is:
 
-- a new chained pointer format: an entry in `slidePointers`, with a test on made-up pages;
+- a new chained pointer format: beside `applySlideV5`, with a test on made-up pages;
 - a layout that differs: told by its size or a field in it, next to the known one. A version
   number is the last resort, and says why nothing else tells them apart;
 - a build that was tested: a line in `knownBuilds`, and its row above.
