@@ -1076,6 +1076,11 @@ func readDeviceTree(path string) (*dtNode, []byte, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	return parseTree(raw)
+}
+
+// parseTree reads a device tree, an IM4P or its payload.
+func parseTree(raw []byte) (_ *dtNode, _ []byte, err error) {
 	b := raw
 	if len(b) > 0 && b[0] == 0x30 {
 		if b, err = im4pPayload(b); err != nil {
@@ -1294,6 +1299,9 @@ func writeRegistry(root, dir string, dt *dtNode, keepTree []byte) error {
 	} else {
 		reg = buildRegistryWithIdentity(dt, false, devID)
 	}
+	if r := darwinRelease(rootKernel(root)); r != "" {
+		reg.props.set("IOKitBuildVersion", vStr(darwinPrefix+r))
+	}
 	return writeRegistryAndStamp(dir, nodeValue(reg), stampFor(dt))
 }
 
@@ -1363,7 +1371,16 @@ func registryCmd(args []string) error {
 		if made {
 			fmt.Println("registry: made again")
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		if changed, err := refreshIdentity(*root); err != nil {
+			return fmt.Errorf("identity: %w", err)
+		} else if changed {
+			clearMobileGestaltCache(*root)
+			fmt.Println("identity: made again")
+		}
+		return nil
 	}
 	if fl.NArg() != 2 {
 		usage()

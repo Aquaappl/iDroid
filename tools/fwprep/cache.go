@@ -31,8 +31,8 @@ import (
 // signed pointer is the plain pointer. This does once, in place, what the kernel and dyld
 // would do at every boot:
 //
-//   - applies slide info v5 with slide 0: every chained rebase becomes the raw pointer
-//     (regular: value_add + offset | high8 << 56; auth: value_add + offset, no signature);
+//   - applies the slide info (v3 or v5) with slide 0: every chained rebase becomes the raw
+//     pointer, the signed ones without their signature (slidePointers);
 //   - rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in executable mappings (Linux keeps
 //     TPIDRRO_EL0 at zero; ikernel keeps the guest's thread pointer in x18, which Apple's
 //     ABI leaves to the platform). Keep the original instruction sites for ikernel,
@@ -544,7 +544,34 @@ func plainMappings(b []byte) ([]mapping, error) {
 	return out, nil
 }
 
-func applySlideV5(b []byte, m mapping) (int, error) {
+// slidePointer is what a chained pointer stands for at slide 0, and how many words on the next
+// one of its page is (0: none).
+type slidePointer func(raw, valueAdd uint64) (value, next uint64)
+
+// slidePointers are the pointer formats of arm64e caches, by the version the slide info says it
+// is of (dyld_cache_format.h's layouts). The versions share their header.
+var slidePointers = map[uint32]slidePointer{
+	// dyld_cache_slide_pointer3. Plain: the value's low 43 bits and, above them, its high 8;
+	// signed: an offset of 32 bits. The next one is in bits 51 to 61.
+	3: func(raw, valueAdd uint64) (uint64, uint64) {
+		next := raw >> 51 & 0x7FF
+		if raw>>63 != 0 {
+			return valueAdd + raw&(1<<32-1), next
+		}
+		return raw&(1<<43-1) | raw>>43&0xFF<<56, next
+	},
+	// dyld_cache_slide_pointer5: an offset of 34 bits either way, the next one in bits 52 to 62.
+	5: func(raw, valueAdd uint64) (uint64, uint64) {
+		target, next := raw&(1<<34-1), raw>>52&0x7FF
+		if raw>>63 != 0 {
+			return valueAdd + target, next
+		}
+		return valueAdd + target | raw>>34&0xFF<<56, next
+	},
+}
+
+// applySlide makes a mapping's chained pointers plain ones, at slide 0.
+func applySlide(b []byte, m mapping) (int, error) {
 	if m.sfoff > uint64(len(b)) {
 		return 0, fmt.Errorf("slide info out of range (mapping at %#x)", m.addr)
 	}
@@ -553,7 +580,8 @@ func applySlideV5(b []byte, m mapping) (int, error) {
 		return 0, fmt.Errorf("short slide info (mapping at %#x)", m.addr)
 	}
 	version, pageSize, count := le.Uint32(s), le.Uint32(s[4:]), le.Uint32(s[8:])
-	if version != 5 {
+	pointer, ok := slidePointers[version]
+	if !ok {
 		return 0, fmt.Errorf("slide info v%d not handled (mapping at %#x)", version, m.addr)
 	}
 	if uint64(count)*2+24 > uint64(len(s)) {
@@ -582,14 +610,7 @@ func applySlideV5(b []byte, m mapping) (int, error) {
 		}
 		for {
 			raw := le.Uint64(b[loc:])
-			target := raw & (1<<34 - 1)
-			next := (raw >> 52) & 0x7FF
-			var value uint64
-			if raw>>63 != 0 {
-				value = valueAdd + target
-			} else {
-				value = (valueAdd + target) | ((raw>>34)&0xFF)<<56
-			}
+			value, next := pointer(raw, valueAdd)
 			le.PutUint64(b[loc:], value)
 			fixed++
 			if next == 0 {
@@ -941,7 +962,8 @@ var macCodePatches = []codePatch{
 }
 
 // The patches of the caches that have their own, by the UUID in the main file's header;
-// every other cache gets codePatches, which fail on a cache they were not made for.
+// the phone's and the iPad's get codePatches, and so does a cache that has the code they were
+// made for where they expect it (patchesFit). Any other gets none: see selectCodePatches.
 var patchesByCache = map[string][]codePatch{
 	// Apple TV and HomeView use the GPU. Only generic cache preparation applies.
 	"547d8c2fd4093c43925b559e06c4c148": nil, // HomeAccessory17,1 24V669
@@ -987,6 +1009,13 @@ func selectCodePatches(dir string) {
 			}
 		}
 	}
+	if id != strings.Repeat("0", 32) && !hasPatches(id) && len(activePatches) > 0 && !patchesFit(dir, activePatches) {
+		// Another release's cache. The patches are instructions for fixed addresses, and one
+		// that seems to fit by itself may be in another function there: none is made. What that
+		// costs is said by the profile (compat.go, code-patches).
+		fmt.Fprintf(os.Stderr, "fwprep: no code patches are known for shared cache %s: it is left with the firmware's own code\n", id)
+		activePatches = nil
+	}
 	if p, ok := patchesByCache[id]; ok {
 		activePatches = p
 		if id == macCacheUUID {
@@ -1002,6 +1031,74 @@ func selectCodePatches(dir string) {
 			replaced.Unlock()
 		}
 	}
+}
+
+// patchesFit says whether the cache in dir has, at every patch's address, the code the patch
+// is for (or the patch itself). All together they tell a cache of the same libraries under
+// another UUID, which any one of them, a few instructions, could not.
+func patchesFit(dir string, patches []codePatch) bool {
+	names, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	fits := map[uint64]bool{}
+	for _, e := range names {
+		if !cacheFileName.MatchString(e.Name()) {
+			continue
+		}
+		f, err := os.Open(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return false
+		}
+		info, err := f.Stat()
+		if err != nil || info.Size() < 0x200 {
+			f.Close()
+			continue
+		}
+		b, err := syscall.Mmap(int(f.Fd()), 0, int(info.Size()), syscall.PROT_READ, syscall.MAP_PRIVATE)
+		f.Close()
+		if err != nil {
+			return false
+		}
+		if maps, err := plainMappings(b); err == nil {
+			for _, p := range patches {
+				for _, m := range maps {
+					if p.addr < m.addr || p.addr >= m.addr+m.size {
+						continue
+					}
+					off, n := m.foff+p.addr-m.addr, uint64(max(len(p.words), len(p.expect)))*4
+					if off+n <= uint64(len(b)) && p.fits(b[off:off+n]) {
+						fits[p.addr] = true
+					}
+				}
+			}
+		}
+		syscall.Munmap(b)
+	}
+	for _, p := range patches {
+		if p.cpuSubcache == "" && !fits[p.addr] {
+			return false
+		}
+	}
+	return true
+}
+
+// fits says whether the code is the patch's, made already or still to be made.
+func (p *codePatch) fits(code []byte) bool {
+	made := true
+	for i, w := range p.words {
+		made = made && le.Uint32(code[i*4:]) == w
+	}
+	if made {
+		return true
+	}
+	for i, w := range p.expect {
+		if le.Uint32(code[i*4:]) != w {
+			return false
+		}
+	}
+	sum := sha256.Sum256(code[:len(p.words)*4])
+	return p.sum == "" || hex.EncodeToString(sum[:]) == p.sum
 }
 
 // What the patches of a cache with a list of its own replaced, by address: the words that
@@ -1499,7 +1596,7 @@ func prepareCacheFile(path string, o Options, patch bool) error {
 			if m.sfsize == 0 {
 				continue
 			}
-			if _, err := applySlideV5(b, m); err != nil {
+			if _, err := applySlide(b, m); err != nil {
 				return err
 			}
 		}

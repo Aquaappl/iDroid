@@ -4,17 +4,23 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	apfs "github.com/blacktop/go-apfs"
 	"github.com/blacktop/go-apfs/types"
 	"github.com/blacktop/go-plist"
+	"golang.org/x/sys/unix"
 )
 
 // The IPSW and the members of it the app downloads, with their sizes unpacked: as in
@@ -60,7 +66,8 @@ const (
 	tvDevice    = "AppleTV14,1"
 )
 
-// The firmwares install knows, by device. Device.java lists the same IPSW members.
+// The firmwares the app downloads, by device: the members an install of them reads. An IPSW
+// from elsewhere needs no entry here (openArchive). Device.java lists the same IPSW members.
 var firmwares = map[string]firmwareSet{
 	phoneDevice: {ipswSize, systemImage, systemSize, cryptexImage, cryptexSize, appCryptexImage, appCryptexSize, deviceTree, deviceTreeSize, "", 0},
 	"Watch7,1":  {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "", 0, "DeviceTree.n207sap.im4p", 39613, "", 0},
@@ -185,9 +192,245 @@ func mkdirInRoot(root, dir string) error {
 	return r.MkdirAll(rel, 0o755)
 }
 
-// install makes a root ikernel boots out of the downloaded members, in `root`, which must
-// not exist yet or be what an interrupted install left (it is started over).
-func install(args []string) error {
+// firmwareSource is where an install reads one firmware from.
+type firmwareSource struct {
+	device  string
+	fw      firmwareSet
+	profile *firmwareProfile // nil for a known firmware's downloaded members until they are a root
+	open    func(name string) (*image, error)
+	origin  string // installation.Source
+	treeTo  string // where the device tree is, or an update's goes
+}
+
+// unpack is extract. Replaced in tests, which have no APFS image.
+var unpack = extract
+
+// openArchive reads an IPSW by what it says of itself: any build, by any members' names.
+func openArchive(source *os.File, device, board, variant, dir, treePath string, r *report) (*firmwareSource, error) {
+	size, err := source.Seek(0, io.SeekEnd)
+	if err != nil {
+		return nil, failf(failInvalidArchive, "local IPSW must be seekable: %w", err)
+	}
+	a, in, err := inspectIPSW(source, size, device, board, variant)
+	if err != nil {
+		return nil, err
+	}
+	for _, w := range in.Warnings {
+		fmt.Fprintln(os.Stderr, "fwprep:", w)
+	}
+	p := in.Profiles[0]
+	r.set(msRecognized, msReached, "")
+	r.set(msMetadata, msReached, "")
+	r.describe(p)
+	if err := p.unsupported(); err != nil {
+		return nil, err
+	}
+	r.set(msHardware, msReached, p.Device.BoardConfig)
+	r.set(msArchive, msReached, "")
+	tree, err := a.read(p.Archive.DeviceTree.Path, maxTreeBytes)
+	if err != nil {
+		return nil, err
+	}
+	dt, _, err := parseTree(tree)
+	if err != nil {
+		return nil, failf(failUnsupportedForm, "%s: %w", p.Archive.DeviceTree.Path, err)
+	}
+	if m, _ := dt.prop("model"); cstr(m) != "" && cstr(m) != device {
+		return nil, failf(failInconsistent, "%s is the device tree of %s, not of %s", p.Archive.DeviceTree.Path, cstr(m), device)
+	}
+	if err := os.WriteFile(treePath, tree, 0o600); err != nil {
+		return nil, err
+	}
+	fw := firmwareSet{systemImage: p.Archive.System.Path}
+	if c := p.Archive.OSCryptex; c != nil {
+		fw.cryptexImage = c.Path
+	}
+	if c := p.Archive.AppCryptex; c != nil && c.Container != "unknown" && c.Container != "encrypted-dmg" {
+		fw.appCryptexImage = c.Path
+	}
+	open := func(name string) (*image, error) {
+		at := filepath.Join(dir, localName(name))
+		r, n, err := a.section(name)
+		if err == nil {
+			return openImageSource(at, r, n)
+		}
+		// Compressed: inflated beside the root, and gone once it is closed.
+		f, err := a.member(name)
+		if err != nil {
+			return nil, err
+		}
+		tmp := at + ".local"
+		if err := inflateMember(f, tmp); err != nil {
+			return nil, err
+		}
+		im, err := openImage(tmp)
+		os.Remove(tmp)
+		return im, err
+	}
+	return &firmwareSource{device, fw, p, open, "ipsw", treePath}, nil
+}
+
+// lookBeforeInstalling probes the images of a firmware that is not a known one, so that what
+// cannot be prepared is refused before anything is written. The images stay open for the install.
+func (s *firmwareSource) lookBeforeInstalling(r *report) error {
+	opened := map[string]*image{}
+	v := &probed{}
+	for _, m := range []struct {
+		name string
+		to   *volumeView
+	}{{s.fw.systemImage, &v.system}, {s.fw.cryptexImage, &v.cryptex}} {
+		if m.name == "" {
+			continue
+		}
+		im, err := s.open(m.name)
+		if err != nil {
+			return err
+		}
+		opened[m.name] = im
+		if *m.to, err = view(im); err != nil {
+			return failf(failUnsupportedForm, "%s: %w", m.name, err)
+		}
+	}
+	sv, err := readSystemVersion(v.system)
+	if err != nil {
+		return failf(failUnsupportedForm, "%s has no system version: %w", s.fw.systemImage, err)
+	}
+	if sv.ProductBuildVersion != s.profile.OS.Build {
+		return failf(failInconsistent, "%s is a system of build %s, the firmware of %s", s.fw.systemImage,
+			sv.ProductBuildVersion, s.profile.OS.Build)
+	}
+	if err := s.profile.probe(v); err != nil {
+		return err
+	}
+	r.describe(s.profile)
+	if err := s.profile.unsupported(); err != nil {
+		return err
+	}
+	r.set(msFilesystem, msReached, s.profile.Filesystem.Layout)
+	for _, reason := range s.profile.Compatibility.Reasons {
+		fmt.Fprintln(os.Stderr, "fwprep:", s.profile.Compatibility.Status+":", reason)
+	}
+	open := s.open
+	s.open = func(name string) (*image, error) {
+		if im := opened[name]; im != nil {
+			delete(opened, name)
+			return im, nil
+		}
+		return open(name)
+	}
+	return nil
+}
+
+// roomFor checks the storage an install writes to, as far as it can be known before.
+func roomFor(p *firmwareProfile, dir string) error {
+	var st unix.Statfs_t
+	if p.Storage == nil || unix.Statfs(dir, &st) != nil {
+		return nil
+	}
+	free, need := uint64(st.Bavail)*uint64(st.Bsize), p.Storage.Unpacked+p.Storage.Temporary
+	if free < need {
+		return failf(failStorage, "not enough free storage: %s %s needs about %.1f GB to unpack, and there are %.1f GB",
+			p.OS.Family, p.OS.Version, float64(need)/1e9, float64(free)/1e9)
+	}
+	return nil
+}
+
+// finishDescribing completes the profile from the unpacked root and keeps it there. A known
+// firmware's install does not depend on it.
+func (s *firmwareSource) finishDescribing(root string) error {
+	p := s.profile
+	if p == nil {
+		sv, err := readSystemVersion(dirView{root})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: no firmware profile: %v\n", err)
+			return nil
+		}
+		p = &firmwareProfile{Schema: profileSchema, OS: profileOS{osFamily(s.device), sv.ProductVersion, sv.ProductBuildVersion, ""},
+			Device: profileDevice{ProductType: s.device}}
+		s.profile = p
+	}
+	p.Installation = &installation{Source: s.origin, InstalledAt: now()}
+	if err := p.probeRoot(root); err != nil {
+		fmt.Fprintf(os.Stderr, "fwprep: cannot look into the unpacked root: %v\n", err)
+	}
+	return p.save(root)
+}
+
+// installed says whether a root was installed to its end.
+func installed(root string) bool {
+	for _, f := range []string{".system-volume", "private/var/.data-volume"} {
+		if _, err := os.Lstat(filepath.Join(root, f)); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// rootSwap keeps a working root that is where the new one goes until the new one is complete.
+type rootSwap struct {
+	sync.Mutex
+	root, previous string
+	kept, done     bool
+}
+
+func beginRoot(root string) (*rootSwap, error) {
+	s := &rootSwap{root: root, previous: root + ".previous"}
+	if _, err := os.Lstat(s.previous); err == nil {
+		// An install that was killed: the root it was to replace is the working one, unless
+		// the new one was complete already.
+		if installed(root) {
+			err = os.RemoveAll(s.previous)
+		} else if err = os.RemoveAll(root); err == nil {
+			err = os.Rename(s.previous, root)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if installed(root) {
+		if err := os.Rename(root, s.previous); err != nil {
+			return nil, err
+		}
+		s.kept = true
+		return s, nil
+	}
+	return s, os.RemoveAll(root)
+}
+
+func (s *rootSwap) commit() error {
+	s.Lock()
+	defer s.Unlock()
+	s.done = true
+	if s.kept {
+		return os.RemoveAll(s.previous)
+	}
+	return nil
+}
+
+// rollback puts the working root back. What a failed install left where there was none stays,
+// for the next one to start over.
+func (s *rootSwap) rollback() error {
+	s.Lock()
+	defer s.Unlock()
+	if s.done || !s.kept {
+		return nil
+	}
+	s.done = true
+	failed := s.root + ".failed"
+	os.RemoveAll(failed)
+	if err := os.Rename(s.root, failed); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Rename(s.previous, s.root); err != nil {
+		return err
+	}
+	return os.RemoveAll(failed)
+}
+
+// install makes a root ikernel boots out of the downloaded members, or of an IPSW, in `root`,
+// which must not exist yet or be what an interrupted install left (it is started over). A
+// complete root that is there is kept until the new one is complete, and is back if it fails.
+func install(args []string) (result error) {
 	fl := flag.NewFlagSet("install", flag.ExitOnError)
 	firmware := fl.String("firmware", "", "directory of the downloaded members")
 	root := fl.String("root", "", "the root to make")
@@ -196,19 +439,60 @@ func install(args []string) error {
 	socket := fl.String("local-ipsw-socket", "", "private Unix socket for IPSW descriptor")
 	keep := fl.Bool("keep", false, "keep the images afterwards")
 	device := fl.String("device", phoneDevice, "the device the firmware is for")
+	board := fl.String("board", "", "with -local-ipsw: the board, where the model has several")
+	variant := fl.String("variant", "", "with -local-ipsw: the BuildIdentity's variant, where it is not the customer's erase install")
+	reportTo := fl.String("report", "", "write how far the install got to this file, whether or not it succeeds")
+	ignoreSpace := fl.Bool("ignore-space", false, "install where there seems to be too little free storage")
 	fl.Parse(args)
 	if *firmware == "" || *root == "" || *ikernel == "" || fl.NArg() != 0 {
 		usage()
 	}
-	fw, ok := firmwares[*device]
-	if !ok {
-		return fmt.Errorf("no firmware known for %s", *device)
+
+	progress := newReport()
+	stage, current := msRecognized, ""
+	var reporting sync.Mutex
+	fail := func(err error) {
+		reporting.Lock()
+		defer reporting.Unlock()
+		for _, id := range milestones { // the first that was not reached
+			if !slices.ContainsFunc(progress.Milestones, func(m milestone) bool { return m.ID == id }) {
+				stage = id
+				break
+			}
+		}
+		progress.set(stage, msFailed, err.Error())
+		progress.Failure = &failureNote{stage, current, codeOf(err), err.Error()}
+		if progress.Profile != nil {
+			progress.Profile.Compatibility.Status = statusFailed
+			if c := codeOf(err); c == failUnsupportedDev || c == failUnsupportedForm {
+				progress.Profile.Compatibility.Status = statusUnsupported
+			}
+		}
+		if *reportTo != "" {
+			if err := progress.write(*reportTo); err != nil {
+				fmt.Fprintf(os.Stderr, "fwprep: cannot write %s: %v\n", *reportTo, err)
+			}
+		}
 	}
-	img := func(name string) string { return filepath.Join(*firmware, name) }
-	open := func(name string) (*image, error) { return openImage(img(name)) }
+	defer func() {
+		if result != nil {
+			fail(result)
+		}
+	}()
+
+	fw, ok := firmwares[*device]
+	if !ok && !*local {
+		return failf(failUnsupportedDev, "no firmware known for %s", *device)
+	}
+	img := func(name string) string { return filepath.Join(*firmware, localName(name)) }
+	src := &firmwareSource{device: *device, fw: fw, origin: "catalog",
+		open: func(name string) (*image, error) { return openImage(img(name)) }}
 	// Where the registry step reads the device tree, which an OTA is unpacked with.
 	treePath := img(fw.deviceTree)
 	if *local {
+		if !ok {
+			treePath = filepath.Join(*firmware, "DeviceTree")
+		}
 		treePath += ".local"
 		defer os.Remove(treePath)
 		var err error
@@ -223,28 +507,82 @@ func install(args []string) error {
 			}
 			defer source.Close()
 		}
-		if fw.ota != "" {
-			open = func(name string) (*image, error) {
-				info, err := source.Stat()
-				if err != nil {
-					return nil, err
-				}
-				if info.Size() != fw.otaSize {
-					return nil, fmt.Errorf("the selected file is not the %s update", *device)
-				}
-				return openImageSource(img(name), source, info.Size())
-			}
-		} else if open, err = openLocal(source, fw, img, treePath); err != nil {
+		info, err := source.Stat()
+		if err != nil {
 			return err
 		}
+		switch {
+		case fw.ota != "" && info.Size() == fw.otaSize:
+			src.open = func(name string) (*image, error) { return openImageSource(img(name), source, info.Size()) }
+		case ok && fw.ota == "" && info.Size() == fw.ipswSize && *variant == "" && *board == "":
+			// A known firmware is read as it always was. What its metadata says besides is
+			// taken along, and is not needed.
+			if src.open, err = openLocal(source, fw, img, treePath); err == nil {
+				if _, in, ierr := inspectIPSW(source, info.Size(), *device, "", ""); ierr == nil {
+					src.profile = in.Profiles[0]
+				} else {
+					fmt.Fprintln(os.Stderr, "fwprep: the IPSW's metadata:", ierr)
+				}
+				break
+			}
+			fmt.Fprintln(os.Stderr, "fwprep: not the known firmware, by its members:", err)
+			fallthrough
+		default:
+			if src, err = openArchive(source, *device, *board, *variant, *firmware, treePath, progress); err != nil {
+				return err
+			}
+			fmt.Println("step inspect")
+			current = "inspect"
+			if err := src.lookBeforeInstalling(progress); err != nil {
+				return err
+			}
+			if !*ignoreSpace {
+				if err := os.MkdirAll(filepath.Dir(*root), 0o755); err != nil {
+					return err
+				}
+				if err := roomFor(src.profile, filepath.Dir(*root)); err != nil {
+					return err
+				}
+			}
+			fw = src.fw
+		}
 	}
-	if err := os.RemoveAll(*root); err != nil {
+	for _, id := range []milestoneID{msRecognized, msMetadata, msHardware, msArchive} {
+		progress.set(id, msReached, "")
+	}
+	swap, err := beginRoot(*root)
+	if err != nil {
 		return err
 	}
+	defer func() {
+		if result != nil {
+			result = errors.Join(result, swap.rollback())
+		}
+	}()
+	// Asked to stop: the working root, where there was one, is back before the process ends.
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	finished := make(chan struct{})
+	defer close(finished)
+	defer signal.Stop(signals)
+	go func() {
+		select {
+		case <-finished:
+		case <-signals:
+			err := failf(failCancelled, "the install was cancelled")
+			fail(err)
+			if err := swap.rollback(); err != nil {
+				fmt.Fprintln(os.Stderr, "fwprep:", err)
+			}
+			fmt.Println("code", failCancelled)
+			fmt.Println("error", err)
+			os.Exit(1)
+		}
+	}()
 
 	// CI and the app's fwprep.log both capture stderr. Keep the progress
 	// protocol on stdout independent of the timings.
-	var current string
+	current = ""
 	var started time.Time
 	step := func(name string) {
 		if current != "" {
@@ -255,23 +593,35 @@ func install(args []string) error {
 	}
 
 	// The System volume, with what restore leaves of the Data volume under private/var.
+	mac := osFamily(*device) == "macOS"
 	step("system")
 	systemImage := fw.systemImage
-	if fw.ota != "" {
+	if fw.ota != "" && systemImage == "" {
 		systemImage = fw.ota
 	}
-	im, err := open(systemImage)
+	im, err := src.open(systemImage)
 	if err != nil {
 		return err
 	}
-	systemCache := ""
+	// Where the cache is: as the volumes were found to have it, or as the known firmware does.
+	systemCache, cryptexCache := "", iosCacheDir
+	if mac {
+		cryptexCache = macCacheDir
+	}
 	if fw.cryptexImage == "" {
 		systemCache = iosCacheDir
 	}
-	if fw.ota != "" {
+	if p := src.profile; p != nil && p.SharedCache != nil && p.SharedCache.Directory != "" {
+		if p.SharedCache.OnCryptex {
+			systemCache, cryptexCache = "", p.SharedCache.Directory
+		} else {
+			systemCache, cryptexCache = p.SharedCache.Directory, ""
+		}
+	}
+	if systemImage == fw.ota {
 		err = extractOTA(im, fw.deviceTree, treePath, *root, otaInstallOptions(*root), progressBytes)
 	} else {
-		err = extract(im, "", *root, installOptions(*root, true, systemCache), progressBytes)
+		err = unpack(im, "", *root, installOptions(*root, true, systemCache), progressBytes)
 	}
 	im.Close()
 	if err != nil {
@@ -283,72 +633,30 @@ func install(args []string) error {
 	cacheDir := filepath.Join(*root, systemCache)
 	if fw.cryptexImage != "" {
 		step("cryptex")
-		im, err = open(fw.cryptexImage)
-		if err != nil {
-			return err
-		}
-		cryptexRoot := filepath.Join(*root, "private/preboot/Cryptexes/OS")
-		cryptexCache := iosCacheDir
-		if *device == macDevice {
-			cryptexRoot = filepath.Join(*root, "System/Volumes/Preboot/Cryptexes/OS")
-			cryptexCache = macCacheDir
-		}
-		if err = mkdirInRoot(*root, cryptexRoot); err == nil {
-			err = extract(im, "", cryptexRoot, installOptions(cryptexRoot, false, cryptexCache), progressBytes)
-		}
-		im.Close()
+		cryptexRoot, err := unpackCryptex(src, *root, "OS", fw.cryptexImage, mac, func(dir string) extractOptions {
+			return installOptions(dir, false, cryptexCache)
+		}, progressBytes)
 		if err != nil {
 			return fmt.Errorf("OS cryptex: %w", err)
 		}
-		cacheDir = filepath.Join(cryptexRoot, cryptexCache)
-		if *device == macDevice {
-			linkDir := filepath.Join(*root, "System/Cryptexes")
-			if err := mkdirInRoot(*root, linkDir); err != nil {
-				return err
-			}
-			link := filepath.Join(linkDir, "OS")
-			if _, lerr := os.Lstat(link); os.IsNotExist(lerr) {
-				if err := os.Symlink("../Volumes/Preboot/Cryptexes/OS", link); err != nil {
-					return err
-				}
-			}
-		}
-		if fw.appCryptexImage != "" {
-			im, err = open(fw.appCryptexImage)
-			if err != nil {
-				return err
-			}
-			// Where the System volume's System/Cryptexes/App points: on the phone and the
-			// iPad a link the volume has, which without this dangles, and with it
-			// System/Library/PreferenceBundles/MobileSafariSettings.bundle (issue #3163).
-			appCryptexRoot := filepath.Join(*root, "private/preboot/Cryptexes/App")
-			if *device == macDevice {
-				appCryptexRoot = filepath.Join(*root, "System/Volumes/Preboot/Cryptexes/App")
-			}
-			// No progress of its own: it is in the cryptex step, whose count the OS cryptex
-			// has just brought to its end, and a second count from zero would take the
-			// app's bar back. The image is small beside it.
-			if err = mkdirInRoot(*root, appCryptexRoot); err == nil {
-				err = extract(im, "", appCryptexRoot, extractOptions{}, nil)
-			}
-			im.Close()
-			if err != nil {
-				return fmt.Errorf("App cryptex: %w", err)
-			}
-			if *device == macDevice {
-				linkDir := filepath.Join(*root, "System/Cryptexes")
-				if err := mkdirInRoot(*root, linkDir); err != nil {
-					return err
-				}
-				link := filepath.Join(linkDir, "App")
-				if _, lerr := os.Lstat(link); os.IsNotExist(lerr) {
-					if err := os.Symlink("../Volumes/Preboot/Cryptexes/App", link); err != nil {
-						return err
-					}
-				}
-			}
+		if cryptexCache != "" {
+			cacheDir = filepath.Join(cryptexRoot, cryptexCache)
 		}
 	}
+	if fw.appCryptexImage != "" {
+		// Where the System volume's System/Cryptexes/App points: on the phone and the
+		// iPad a link the volume has, which without this dangles, and with it
+		// System/Library/PreferenceBundles/MobileSafariSettings.bundle (issue #3163).
+		// No progress of its own: it is in the cryptex step, whose count the OS cryptex
+		// has just brought to its end, and a second count from zero would take the
+		// app's bar back. The image is small beside it.
+		if _, err := unpackCryptex(src, *root, "App", fw.appCryptexImage, mac, func(string) extractOptions {
+			return extractOptions{}
+		}, nil); err != nil {
+			return fmt.Errorf("App cryptex: %w", err)
+		}
+	}
+	progress.set(msFilesystem, msReached, "")
 
 	step("cache")
 	if err := patchCache(cacheDir); err != nil {
@@ -356,6 +664,12 @@ func install(args []string) error {
 	}
 
 	step("registry")
+	if err := src.finishDescribing(*root); err != nil {
+		return fmt.Errorf("firmware profile: %w", err)
+	}
+	if src.profile != nil {
+		progress.describe(src.profile)
+	}
 	if _, err := ensureDeviceIdentity(*root); err != nil {
 		return fmt.Errorf("device identity: %w", err)
 	}
@@ -364,7 +678,7 @@ func install(args []string) error {
 	}
 
 	step("data")
-	if *device == macDevice {
+	if mac {
 		if err := prepareMacOSData(*root); err != nil {
 			return fmt.Errorf("macOS data volume: %w", err)
 		}
@@ -373,6 +687,7 @@ func install(args []string) error {
 			return fmt.Errorf("data volume: %w", err)
 		}
 	}
+	progress.set(msPreparation, msReached, "")
 
 	// What scripts/demo.sh marks a root it installed with.
 	for _, f := range []string{".system-volume", "private/var/.data-volume"} {
@@ -386,6 +701,18 @@ func install(args []string) error {
 	if err := syncRoot(*root); err != nil {
 		return err
 	}
+	if err := swap.commit(); err != nil {
+		fmt.Fprintln(os.Stderr, "fwprep: cannot delete the system this one replaces:", err)
+	}
+	progress.set(msInstalled, msReached, "")
+	if err := progress.write(reportPath(*root)); err != nil {
+		fmt.Fprintln(os.Stderr, "fwprep: cannot keep the compatibility report:", err)
+	}
+	if *reportTo != "" {
+		if err := progress.write(*reportTo); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot write %s: %v\n", *reportTo, err)
+		}
+	}
 	if !*keep && !*local {
 		for _, name := range []string{fw.systemImage, fw.cryptexImage, fw.appCryptexImage, fw.ota} {
 			if name == "" {
@@ -397,6 +724,40 @@ func install(args []string) error {
 	}
 	step("done")
 	return nil
+}
+
+// unpackCryptex unpacks a cryptex where System/Cryptexes/NAME points, which it makes where the
+// System volume has nothing there (a Mac's). It returns the directory.
+func unpackCryptex(src *firmwareSource, root, name, member string, mac bool, opts func(dir string) extractOptions,
+	progress func(files, bytes int64)) (string, error) {
+	im, err := src.open(member)
+	if err != nil {
+		return "", err
+	}
+	defer im.Close()
+	rel, linked := cryptexDir(root, name, mac)
+	dir := filepath.Join(root, rel)
+	if err := mkdirInRoot(root, dir); err != nil {
+		return "", err
+	}
+	if err := unpack(im, "", dir, opts(dir), progress); err != nil {
+		return "", err
+	}
+	if linked {
+		return dir, nil
+	}
+	links := filepath.Join(root, "System/Cryptexes")
+	if err := mkdirInRoot(root, links); err != nil {
+		return "", err
+	}
+	if _, err := os.Lstat(filepath.Join(links, name)); os.IsNotExist(err) {
+		target, err := filepath.Rel("System/Cryptexes", rel)
+		if err != nil {
+			return "", err
+		}
+		return dir, os.Symlink(target, filepath.Join(links, name))
+	}
+	return dir, nil
 }
 
 func progressBytes(files, bytes int64) { fmt.Printf("progress %d %d\n", bytes, files) }

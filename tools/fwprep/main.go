@@ -5,6 +5,12 @@
 // step is done, on the device and on a computer alike:
 //
 //	fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL]   all of it (what the app runs)
+//	fwprep install -local-ipsw [-device MODEL] [-board B] [-variant V] [-report FILE] ... < IPSW
+//	                                                         out of any IPSW, by what it says of
+//	                                                         itself (ipsw.go, compat.go)
+//	fwprep inspect [-json] [-device MODEL] [-deep] IPSW      what an IPSW is, without unpacking it
+//	fwprep profile -root DIR                                 an installed root's profile (profile.go)
+//	fwprep report -root DIR [-boot] [-set MILESTONE=STATE]   how far it got (report.go)
 //	fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] [-nolse2] DIR      the shared cache (cache.go)
 //	fwprep registry DEVICETREE OUT.bin                       the IOKit registry (registry.go)
 //	fwprep registry -root DIR [DEVICETREE]                   the root's, again if an older fwprep
@@ -45,6 +51,12 @@ func main() {
 	switch os.Args[1] {
 	case "install":
 		err = install(os.Args[2:])
+	case "inspect":
+		err = inspectCmd(os.Args[2:])
+	case "profile":
+		err = profileCmd(os.Args[2:])
+	case "report":
+		err = reportCmd(os.Args[2:])
 	case "ls":
 		err = ls(os.Args[2:])
 	case "extract":
@@ -86,6 +98,10 @@ func main() {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "fwprep:", err)
+		// Before the error, which the app takes for the last word: what kind it is.
+		if code := codeOf(err); code != failOther {
+			fmt.Println("code", code)
+		}
 		fmt.Println("error", err)
 		os.Exit(1)
 	}
@@ -93,6 +109,11 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage: fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL]
+       fwprep install -local-ipsw -firmware DIR -root DIR -ikernel PATH [-device MODEL] [-board BOARD]
+                      [-variant VARIANT] [-report FILE] [-ignore-space] < IPSW
+       fwprep inspect [-json] [-device MODEL [-board BOARD] [-variant VARIANT] [-deep]] IPSW
+       fwprep profile -root DIR
+       fwprep report -root DIR [-boot] [-set MILESTONE=reached|failed[:DETAIL]]...
        fwprep ls IMAGE [PATH]
        fwprep extract IMAGE DEST [PATH]
        fwprep ota OTA.aea DEST [DEVICETREE]

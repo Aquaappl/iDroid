@@ -59,16 +59,20 @@ func parseLocalIPSW(source io.ReaderAt, size int64, members []ipswMember) (*loca
 	return a, nil
 }
 func (a *localIPSW) section(name string) (io.ReaderAt, int64, error) {
-	f := a.members[name]
+	return storedSection(a.source, a.size, a.members[name], name)
+}
+
+// storedSection is where an uncompressed member is in its archive.
+func storedSection(source io.ReaderAt, size int64, f *zip.File, name string) (io.ReaderAt, int64, error) {
 	if f == nil || f.Method != zip.Store {
 		return nil, 0, fmt.Errorf("not a stored member: %s", name)
 	}
 	off, err := f.DataOffset()
 	n := int64(f.UncompressedSize64)
-	if err != nil || off < 0 || n < 0 || off > a.size || n > a.size-off {
+	if err != nil || off < 0 || n < 0 || off > size || n > size-off {
 		return nil, 0, fmt.Errorf("invalid member range: %s", name)
 	}
-	return io.NewSectionReader(a.source, off, n), n, nil
+	return io.NewSectionReader(source, off, n), n, nil
 }
 func (a *localIPSW) isStored(name string) bool {
 	f := a.members[name]
@@ -79,6 +83,12 @@ func (a *localIPSW) extractFile(name, dst string) error {
 	if f == nil {
 		return fmt.Errorf("missing member: %s", name)
 	}
+	return inflateMember(f, dst)
+}
+
+// inflateMember writes a member's contents to dst, or nothing.
+func inflateMember(f *zip.File, dst string) error {
+	name := f.Name
 	r, err := f.Open()
 	if err != nil {
 		return err
