@@ -789,7 +789,7 @@ final class Kernel {
                 IosFiles.rootsChanged(c);
             }
         }
-        File[] kept = home.listFiles((dir, name) -> name.startsWith(FirmwareInstall.KEPT_ROOT));
+        File[] kept = home.listFiles((dir, name) -> name.startsWith(Installations.KEPT_ROOT));
         if (kept != null) for (File f : kept) moved &= f.renameTo(new File(trash, d.model + "-" + f.getName()));
         // An installation of its own goes as a whole, and the device is its first one again.
         File base = d.base(c);

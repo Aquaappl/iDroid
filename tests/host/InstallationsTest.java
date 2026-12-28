@@ -21,6 +21,51 @@ public final class InstallationsTest {
         Files.write(root.resolve("private/var/data"), data.getBytes("UTF-8"));
     }
 
+    static boolean delete(File f) {
+        File[] all = f.listFiles();
+        if (all != null) for (File c : all) delete(c);
+        return f.delete();
+    }
+
+    private static String data(File root) throws IOException {
+        return new String(Files.readAllBytes(root.toPath().resolve("private/var/data")), "UTF-8");
+    }
+
+    /** A root with the user's data that lost what starts it, replaced by an import that is cut short. */
+    private static void interrupted(File base) throws IOException {
+        File home = Installations.create(base, "24Z1");
+        system(home, "precious");
+        Files.delete(home.toPath().resolve("root/sbin/launchd"));
+        Files.createDirectories(home.toPath().resolve("root.new/sbin"));
+        Files.write(home.toPath().resolve("root.new/sbin/launchd"), new byte[] {1});
+        same(Installations.setAside(home) != null, true);  // and the app ends here, between the renames
+        same(new File(home, "root").exists(), false);
+
+        // The next import, of another build, cleans up first.
+        Installations.clean(base, InstallationsTest::delete);
+        Installations.create(base, "24Z2");
+        same(data(new File(home, "root")), "precious");
+        // Once more, to its end this time: the old one is kept beside the new one, also by cleaning.
+        Files.createDirectories(home.toPath().resolve("root.new/sbin"));
+        Files.write(home.toPath().resolve("root.new/sbin/launchd"), new byte[] {1});
+        File kept = Installations.promote(home);
+        same(Installations.installed(home), true);
+        delete(new File(home, "root"));  // even where the new one goes again
+        Installations.clean(base, InstallationsTest::delete);
+        same(kept.exists() ? data(kept) : data(new File(home, "root")), "precious");
+
+        // What no import is known to have made stays: an unmarked directory, and a file of the user's.
+        File foreign = new File(base, "installs/24Z3"), mixed = Installations.create(base, "24Z4");
+        Files.createDirectories(foreign.toPath().resolve("root.new"));
+        Files.createDirectories(mixed.toPath().resolve("root.new"));
+        Files.write(mixed.toPath().resolve("ikernel.args"), new byte[] {1});
+        Installations.clean(base, InstallationsTest::delete);
+        same(new File(foreign, "root.new").exists(), true);
+        same(new File(mixed, "ikernel.args").exists(), true);
+        same(new File(mixed, "root.new").exists(), false);
+        delete(new File(base, "installs"));
+    }
+
     public static void main(String[] args) throws IOException {
         File base = Files.createTempDirectory("installations").toFile();
         // As every install was before: the device's directory, with no choice made.
@@ -40,15 +85,15 @@ public final class InstallationsTest {
         Files.createDirectories(other.toPath().resolve("root.new/private/var"));
         same(Installations.home(base), base);
         same(Installations.list(base), Collections.singletonList(""));
-        same(Installations.unfinished(base), Collections.singletonList(other));
         try {
             Installations.choose(base, "24Z999");
             throw new AssertionError("an installation without a system was chosen");
         } catch (IOException expected) { }
         same(Installations.home(base), base);
-        // A root that lost a file is not taken for a leftover.
-        Files.createDirectories(other.toPath().resolve("root/private/var"));
-        same(Installations.unfinished(base), Collections.emptyList());
+        Installations.clean(base, InstallationsTest::delete);
+        same(other.exists(), false);
+        interrupted(base);
+        other = Installations.create(base, "24Z999");
 
         system(other, "second");
         same(Installations.home(base), base);  // still, until it is chosen

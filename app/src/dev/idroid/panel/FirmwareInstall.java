@@ -43,7 +43,8 @@ final class FirmwareInstall {
         return t;
     }
 
-    static final String KEPT_ROOT = "root.kept-";
+    /** How long fwprep has to stop its workers and clean up, once it is asked to end. */
+    private static final long GRACE_MS = 15_000;
 
     enum Phase { IDLE, RUNNING, DONE, FAILED }
 
@@ -59,6 +60,7 @@ final class FirmwareInstall {
 
     private final Context context;
     private final Uri local;
+    private final FirmwareImport.Target target;  // where a local IPSW goes, or null
     private final FirmwareProfile profile;  // the local IPSW's, or null
     private final Device device;
     private final File home;  // the installation it goes to, which need not be the one the app is now
@@ -68,6 +70,7 @@ final class FirmwareInstall {
     FirmwareInstall(Context c) {
         context = c.getApplicationContext();
         local = null;
+        target = null;
         profile = null;
         device = Device.current(context);
         home = Kernel.home(context);
@@ -76,6 +79,7 @@ final class FirmwareInstall {
     FirmwareInstall(Context c, Uri local, FirmwareImport.Target target) {
         context = c.getApplicationContext();
         this.local = local;
+        this.target = target;
         profile = target.profile;
         device = target.device;
         home = target.home(context);
@@ -108,7 +112,7 @@ final class FirmwareInstall {
     void stop() {
         stopped = true;
         Process p = process;
-        if (p != null) p.destroyForcibly();
+        if (p != null) ProcessEnd.request(p, GRACE_MS);  // run() waits for its end
     }
 
     /** Runs the install to its end; returns whether the root is in place. */
@@ -131,8 +135,9 @@ final class FirmwareInstall {
             if (local != null && fd == null) throw new IOException("Cannot open local IPSW");
             if (local != null) {
                 if (profile.fingerprint.isEmpty()) throw new IOException("The IPSW was not inspected");
-                Installations.create(home, "");
+                Installations.create(target.device.base(context), target.id);
             }
+            Installations.recover(home);  // a root that an install ended with the app had set aside
             // The staging directory is this class's alone, and holds no system that ever ran.
             if (!deleteTree(staging)) throw new IOException("cannot remove " + staging);
             ProcessBuilder b = new ProcessBuilder(Pin.wrap(libs + "/libfwprep.so", "install",
@@ -160,7 +165,7 @@ final class FirmwareInstall {
                 if (new File(home, "setup-ignore-space").exists()) b.command().add("-ignore-space");
             }
             process = b.start();
-            if (stopped) process.destroyForcibly();
+            if (stopped) ProcessEnd.request(process, GRACE_MS);
             if (fd != null && !stopped) sendFirmwareFd(socketPath, fd, process, () -> stopped);
             long base = 0;
             boolean finished = false;
@@ -194,16 +199,9 @@ final class FirmwareInstall {
             // An install is made only where there is no system that starts. What is there may still
             // be one that lost a file, with the user's data: it is kept beside the new one, and
             // goes with it (Kernel.deleteSystem).
-            File old = new File(home, KEPT_ROOT + System.currentTimeMillis());
-            if (root.exists()) {
-                if (!root.renameTo(old)) throw new IOException("cannot rename " + root);
-                Log.w(TAG, "a root that was not complete is kept as " + old);
-            }
-            if (!staging.renameTo(root)) {
-                if (old.exists() && !old.renameTo(root)) Log.e(TAG, "cannot put " + root + " back");
-                throw new IOException("cannot rename " + staging);
-            }
-            String[] nothing = old.list();
+            File old = Installations.promote(home);
+            if (old != null) Log.w(TAG, "a root that was not complete is kept as " + old);
+            String[] nothing = old == null ? null : old.list();
             if (nothing != null && nothing.length == 0) old.delete();
             status.done = total();
             status.phase = Phase.DONE;
@@ -217,10 +215,8 @@ final class FirmwareInstall {
             return false;
         } finally {
             Process p = process;
-            if (p != null && p.isAlive()) {
-                p.destroyForcibly();
-                try { p.waitFor(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-            }
+            // It has ended before anything it writes to is deleted, below or by DownloadService.
+            if (p != null) ProcessEnd.await(p, GRACE_MS);
             process = null;
             if (socketPath != null) socketPath.delete();
             if (local != null) {

@@ -68,13 +68,11 @@ public final class DownloadService extends Service {
         // A service started again without its process's memory has nothing confirmed to go by.
         if (t == null) return;
         // What earlier imports left: the storage is this one's.
-        for (Device d : Device.listed())
-            for (java.io.File f : Installations.unfinished(d.base(this))) FirmwareInstall.deleteTree(f);
+        for (Device d : Device.listed()) Installations.clean(d.base(this), FirmwareInstall::deleteTree);
         if (Installations.installed(t.home(this))) return;
         installing = new FirmwareInstall(this, local, t);
         if (cancelled || !installing.run()) {
-            if (!t.id.isEmpty() && Installations.unfinished(t.device.base(this)).contains(t.home(this)))
-                FirmwareInstall.deleteTree(t.home(this));
+            Installations.clean(t.device.base(this), FirmwareInstall::deleteTree);
             return;
         }
         // Changing ends the system that runs, so with one there it is the user's to do.
