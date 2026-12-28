@@ -27,25 +27,41 @@ public final class InstallationsTest {
         same(Installations.home(base), base);
         same(Installations.list(base), Collections.emptyList());
         same(Installations.place(base, "24B156", "24B156"), "");
-        same(Installations.place(base, "23Z999", "24B156"), "23Z999");
+        same(Installations.place(base, "24Z999", "24B156"), "24Z999");
         system(base, "first");
         same(Installations.list(base), Collections.singletonList(""));
         // The known build once more has a place of its own: the first is not written over.
         same(Installations.place(base, "24B156", "24B156"), "24B156");
 
-        Installations.choose(base, "23Z999");
-        File other = Installations.home(base);
-        same(other, new File(base, "installs/23Z999"));
-        same(Installations.installed(other), false);
+        // An import goes to a place that is not chosen, so whatever becomes of it the system that
+        // was there opens: failed, cancelled, or ended with the app in the middle.
+        File other = Installations.create(base, "24Z999");
+        same(other, new File(base, "installs/24Z999"));
+        Files.createDirectories(other.toPath().resolve("root.new/private/var"));
+        same(Installations.home(base), base);
+        same(Installations.list(base), Collections.singletonList(""));
+        same(Installations.unfinished(base), Collections.singletonList(other));
+        try {
+            Installations.choose(base, "24Z999");
+            throw new AssertionError("an installation without a system was chosen");
+        } catch (IOException expected) { }
+        same(Installations.home(base), base);
+        // A root that lost a file is not taken for a leftover.
+        Files.createDirectories(other.toPath().resolve("root/private/var"));
+        same(Installations.unfinished(base), Collections.emptyList());
+
         system(other, "second");
-        same(Installations.list(base), Arrays.asList("", "23Z999"));
-        same(Installations.place(base, "23Z999", "24B156"), null);
+        same(Installations.home(base), base);  // still, until it is chosen
+        Installations.choose(base, "24Z999");
+        same(Installations.home(base), other);
+        same(Installations.list(base), Arrays.asList("", "24Z999"));
+        same(Installations.place(base, "24Z999", "24B156"), null);
 
         // Each keeps its own data as the choice goes to and fro.
         Installations.choose(base, "");
         same(Installations.home(base), base);
         same(new String(Files.readAllBytes(base.toPath().resolve("root/private/var/data"))), "first");
-        Installations.choose(base, "23Z999");
+        Installations.choose(base, "24Z999");
         same(new String(Files.readAllBytes(Installations.home(base).toPath().resolve("root/private/var/data"))), "second");
 
         // A choice that is damaged, that leads out of the directory, or whose system is gone is none.

@@ -81,7 +81,7 @@ static void version_case(const char* tmp, const char* line, const char* release,
     const std::string caches = std::string(root) + "/System/Library/Caches/idroid";
     std::filesystem::create_directories(caches, ec);
     if (FILE* f = fopen((caches + "/identity").c_str(), "w")) {
-      fprintf(f, "machine=iPhone14,7\nboard=D27AP\nos_version=26.4\nos_build=23Z999\n%s\n", line);
+      fprintf(f, "machine=iPhone14,7\nboard=D27AP\nos_version=27.4\nos_build=24Z999\n%s\n", line);
       fclose(f);
     }
     path::set_root(root);
@@ -215,12 +215,12 @@ int main() {
     }
   }
 
-  version_case(tmp, "kern_version=Darwin Kernel Version 26.4.1: Mon Jan  5 2026; root:xnu-1/RELEASE", "26.4.1", "23Z999", true);
-  version_case(tmp, "", "27.2.0", "23Z999", false);  // not known: ikernel's own
-  version_case(tmp, "kern_version=Darwin Kernel Version 26.4: x", "27.2.0", "23Z999", false);
-  version_case(tmp, "kern_version=Darwin Kernel Version 26..1: x", "27.2.0", "23Z999", false);
-  version_case(tmp, "kern_version=Linux 6.1.0: x", "27.2.0", "23Z999", false);
-  version_case(tmp, ("kern_version=Darwin Kernel Version 26.4.1: " + std::string(300, 'x')).c_str(), "27.2.0", "23Z999", false);
+  version_case(tmp, "kern_version=Darwin Kernel Version 27.4.1: Mon Jan  5 2026; root:xnu-1/RELEASE", "27.4.1", "24Z999", true);
+  version_case(tmp, "", "27.2.0", "24Z999", false);  // not known: ikernel's own
+  version_case(tmp, "kern_version=Darwin Kernel Version 27.4: x", "27.2.0", "24Z999", false);
+  version_case(tmp, "kern_version=Darwin Kernel Version 27..1: x", "27.2.0", "24Z999", false);
+  version_case(tmp, "kern_version=Linux 6.1.0: x", "27.2.0", "24Z999", false);
+  version_case(tmp, ("kern_version=Darwin Kernel Version 27.4.1: " + std::string(300, 'x')).c_str(), "27.2.0", "24Z999", false);
 
   path::set_root(dir);
 

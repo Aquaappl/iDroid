@@ -57,12 +57,40 @@ public final class DownloadService extends Service {
         Toast.makeText(c, R.string.staging_failed, Toast.LENGTH_LONG).show();
     }
     static boolean localRunning() { return localRun; }
-    /** What the local IPSW is, as it was inspected: read by the install that startLocal asks for. */
-    private static volatile FirmwareProfile importing;
+    /** What is installed of the local IPSW, and where: read by the install that startLocal asks for. */
+    private static volatile FirmwareImport.Target importing;
+    /** The import that came to be while the app was another system: the guide offers to change to it. */
+    static volatile FirmwareImport.Target imported;
+    static FirmwareImport.Target importing() { return localRun ? importing : null; }
+
+    /** An import in a place that must still be free. The app's own system is not touched. */
+    private void installLocal(Uri local, FirmwareImport.Target t) {
+        // A service started again without its process's memory has nothing confirmed to go by.
+        if (t == null) return;
+        // What earlier imports left: the storage is this one's.
+        for (Device d : Device.listed())
+            for (java.io.File f : Installations.unfinished(d.base(this))) FirmwareInstall.deleteTree(f);
+        if (Installations.installed(t.home(this))) return;
+        installing = new FirmwareInstall(this, local, t);
+        if (cancelled || !installing.run()) {
+            if (!t.id.isEmpty() && Installations.unfinished(t.device.base(this)).contains(t.home(this)))
+                FirmwareInstall.deleteTree(t.home(this));
+            return;
+        }
+        // Changing ends the system that runs, so with one there it is the user's to do.
+        if (Kernel.hasFirmware(this)) imported = t;
+        else try {
+            Kernel.switchTo(this, t.device, t.id);
+        } catch (IOException e) {
+            Log.e("iDroid", "cannot change to the new installation", e);
+            imported = t;
+        }
+    }
     // Started from the guide on screen, so a plain start is allowed; the service then puts itself
     // in the foreground, and a phone that refuses that leaves no foreground owed (see onStartCommand).
-    static void startLocal(Context c, Uri uri, FirmwareProfile profile) {
-        importing = profile;
+    static void startLocal(Context c, Uri uri, FirmwareImport.Target target) {
+        importing = target;
+        imported = null;
         c.startService(new Intent(c, DownloadService.class).setAction(START).setData(uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
     }
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -135,8 +163,7 @@ public final class DownloadService extends Service {
                     int notice = clearStaging(intent.getStringExtra("model"));
                     main.post(() -> Toast.makeText(this, notice, Toast.LENGTH_LONG).show());
                 } else if (local != null) {
-                    installing = new FirmwareInstall(this, local, importing);
-                    if (!cancelled && !Kernel.hasFirmware(this)) installing.run();
+                    installLocal(local, importing);
                 } else {
                     if (!FirmwareDownload.downloaded(this)) d.run();
                     else FirmwareDownload.status.phase = FirmwareDownload.Phase.DONE;
@@ -219,7 +246,7 @@ public final class DownloadService extends Service {
             text = SetupActivity.installStep(this) + " · " + permille / 10 + " % · " + FirmwareInstall.progressDetail(this);
         } else if (localRun) {
             permille = 0;
-            text = Device.current(this).words(getString(R.string.local_install)).toString();
+            text = getString(R.string.local_install);
         } else {
             permille = (int) (s.done * 1000 / FirmwareDownload.total(this));
             text = getString(R.string.firmware_progress, Setup.bytes(s.done), Setup.bytes(FirmwareDownload.total(this)));

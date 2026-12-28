@@ -146,42 +146,43 @@ final class FirmwareImport {
         b.show();
     }
 
-    /** Makes the app the new installation's, which has no system yet, and installs it. */
+    /** Where an import goes: a place of its own, chosen only once there is a system in it. */
+    static final class Target {
+        final Device device;
+        final String id;
+        final FirmwareProfile profile;
+
+        Target(Device device, String id, FirmwareProfile profile) {
+            this.device = device;
+            this.id = id;
+            this.profile = profile;
+        }
+
+        File home(Context c) {
+            return Installations.dir(device.base(c), id);
+        }
+    }
+
+    /**
+     * Installs it in its place. The app stays the system it is, which keeps opening whether the
+     * install fails, is cancelled or the app is ended; DownloadService changes to the new one
+     * when it is there, if the app has none now.
+     */
     private static void start(Activity a, Uri file, FirmwareProfile p, Device d, String id) {
         if (busy || DownloadService.running() || Installer.busy()) {
             Toast.makeText(a, R.string.settings_device_busy, Toast.LENGTH_LONG).show();
             return;
         }
-        busy = true;
-        final Context app = a.getApplicationContext();
-        new Thread(() -> {
-            String error = null;
-            try {
-                Kernel.switchTo(app, d, id);
-            } catch (IOException e) {
-                Log.e(TAG, "cannot make an installation", e);
-                error = e.getMessage();
-            }
-            final String failed = error;
-            a.runOnUiThread(() -> {
-                busy = false;
-                if (failed != null) {
-                    if (!a.isFinishing() && !a.isDestroyed()) say(a, app.getString(R.string.install_failed, failed));
-                    return;
-                }
-                // The right to read the file is this activity's, which ends here: kept until the
-                // install is done with it (FirmwareInstall), where the file's provider allows that.
-                try {
-                    app.getContentResolver().takePersistableUriPermission(file, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                } catch (SecurityException e) {
-                    Log.w(TAG, "the file can be read only while the service that was given it runs");
-                }
-                DownloadService.startLocal(a, file, p);
-                a.startActivity(new Intent(app, SetupActivity.class).putExtra(SetupActivity.FIRMWARE_STEP, true)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
-                a.finish();
-            });
-        }, "prepare installation").start();
+        // The right to read the file is this activity's: kept until the install is done with it
+        // (FirmwareInstall), where the file's provider allows that.
+        try {
+            a.getContentResolver().takePersistableUriPermission(file, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (SecurityException e) {
+            Log.w(TAG, "the file can be read only while the service that was given it runs");
+        }
+        DownloadService.startLocal(a, file, new Target(d, id, p));
+        if (!(a instanceof SetupActivity))
+            a.startActivity(new Intent(a, SetupActivity.class).putExtra(SetupActivity.FIRMWARE_STEP, true));
     }
 
     /** What the IPSW is for, in fwprep's words. */

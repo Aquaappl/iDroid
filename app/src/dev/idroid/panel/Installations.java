@@ -54,14 +54,40 @@ final class Installations {
         return dir(base, chosen(base));
     }
 
-    /** Chooses an installation, and makes its directory where it is a new one. */
+    /** Makes the directory of a new installation, which is not chosen until it has a system. */
+    static File create(File base, String id) throws IOException {
+        File home = dir(base, id);
+        Files.createDirectories(home.toPath());
+        return home;
+    }
+
+    /**
+     * The installations that never came to be: no root, whole or not, but what an install that
+     * failed or was ended with the app left. The one chosen is never one of them.
+     */
+    static List<File> unfinished(File base) {
+        List<File> all = new ArrayList<>();
+        String[] names = new File(base, DIR).list();
+        if (names != null) {
+            Arrays.sort(names);
+            for (String id : names) {
+                if (!valid(id) || id.equals(chosen(base))) continue;
+                File home = dir(base, id);
+                if (home.isDirectory() && !Files.isSymbolicLink(home.toPath())
+                        && !Files.exists(new File(home, "root").toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) all.add(home);
+            }
+        }
+        return all;
+    }
+
+    /** Chooses an installation that has a system, or the first. */
     static void choose(File base, String id) throws IOException {
         Path choice = new File(base, CHOICE).toPath();
         if (id.isEmpty()) {
             Files.deleteIfExists(choice);
             return;
         }
-        Files.createDirectories(dir(base, id).toPath());
+        if (!installed(dir(base, id))) throw new IOException("no system in installation " + id);
         Path next = new File(base, CHOICE + ".new").toPath();
         Files.write(next, id.getBytes(StandardCharsets.UTF_8));
         Files.move(next, choice, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);

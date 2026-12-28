@@ -22,6 +22,8 @@ final class FirmwareProfile {
     final boolean installable;
     final List<String> reasons = new ArrayList<>();
     final long needed;
+    /** Of the archive and what was chosen in it: an install goes on only with the same. */
+    final String fingerprint;
     /** What an install writes in fwprep's "system" and "cryptex" steps, about. */
     final long systemBytes, cryptexBytes;
 
@@ -39,6 +41,7 @@ final class FirmwareProfile {
         JSONArray why = c.optJSONArray("reasons");
         for (int i = 0; why != null && i < why.length(); i++) reasons.add(why.getString(i));
         JSONObject storage = p.optJSONObject("storage"), archive = p.optJSONObject("archive");
+        fingerprint = archive == null ? "" : archive.getString("fingerprint");
         needed = storage == null ? 0 : storage.getLong("needed");
         long unpacked = storage == null ? 0 : storage.getLong("unpacked");
         long system = size(archive, "system"), cryptex = size(archive, "osCryptex");

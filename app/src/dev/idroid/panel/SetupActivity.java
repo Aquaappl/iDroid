@@ -756,6 +756,7 @@ public final class SetupActivity extends Activity {
         return Kernel.hasFirmware(this) + "/" + FirmwareDownload.downloaded(this) + "/" + DownloadService.running()
                 + "/" + (s.phase == FirmwareDownload.Phase.FAILED) + "/" + DownloadService.installing()
                 + "/" + FirmwareInstall.status.phase + "/" + DownloadService.localRunning()
+                + "/" + (DownloadService.imported != null)
                 + "/" + (FirmwareDownload.have(this) == 0) + "/" + hasStaging();
     }
 
@@ -793,27 +794,26 @@ public final class SetupActivity extends Activity {
     private void firmware() {
         title.setText(words(getText(R.string.firmware_title)));
         firmwareShape = firmwareShape();
+        if (DownloadService.localRunning()) {
+            importRunning();
+            return;
+        }
         if (Kernel.hasFirmware(this)) {
             item(R.string.firmware_title, getString(R.string.firmware_installed), GREEN);
+            // An import beside this system: how it ended.
+            FirmwareImport.Target t = DownloadService.imported;
+            if (t != null) {
+                text(body, getString(R.string.import_done, t.profile.system, t.profile.version, t.profile.build), 15, WHITE);
+                button(body, getString(R.string.import_open, t.profile.system, t.profile.version), v -> open(t));
+            } else if (FirmwareInstall.status.phase == FirmwareInstall.Phase.FAILED)
+                text(body, FirmwareInstall.status.error, 15, RED);
             return;
         }
         next.setEnabled(false);
         String total = Setup.bytes(FirmwareDownload.total(this));
         Device device = Device.current(this);
-        // An installation of another build (Installations): only an IPSW makes it. The download is
-        // the first one's.
-        boolean imported = !Installations.chosen(device.base(this)).isEmpty();
-        if (!imported) text(body, getString(R.string.firmware_body, device.version, device.build, device.name, total, device.system), 16, WHITE);
+        text(body, getString(R.string.firmware_body, device.version, device.build, device.name, total, device.system), 16, WHITE);
         offerCleanup();
-        if (DownloadService.localRunning()) {
-            text(body, getString(R.string.local_install), 15, WHITE);
-            progress = ui.progress(body, dp(20));
-            progressText = text(body, "", 15, WHITE);
-            progressDetail = text(body, "", 14, GREY);
-            button(body, getString(R.string.local_cancel), v -> DownloadService.pause(this));
-            updateProgress();
-            return;
-        }
         if (!DownloadService.running() && FirmwareInstall.status.phase == FirmwareInstall.Phase.FAILED)
             text(body, FirmwareInstall.status.error, 15, RED);
         if (!DownloadService.running() && !FirmwareDownload.downloaded(this)
@@ -821,15 +821,6 @@ public final class SetupActivity extends Activity {
             button(body, getString(R.string.local_open), v -> FirmwareImport.pick(this));
             text(body, getString(R.string.import_hint), 14, GREY);
         }
-        // A new installation that did not come to be: the others are still there.
-        if (!DownloadService.running()) {
-            java.io.File base = device.base(this);
-            for (String id : Installations.list(base)) {
-                String version = Device.systemVersion(Installations.dir(base, id), "ProductVersion");
-                button(body, getString(R.string.import_back, device.system, version == null ? "?" : version), v -> back(device, id));
-            }
-        }
-        if (imported) return;
         if (DownloadService.installing() || FirmwareDownload.downloaded(this)) {
             // Downloaded: made into the root on this device (FirmwareInstall), which takes minutes.
             item(R.string.firmware_title, getString(R.string.firmware_downloaded), GREEN);
@@ -915,14 +906,29 @@ public final class SetupActivity extends Activity {
             FirmwareImport.picked(this, data.getData());
     }
 
-    /** Leaves an installation without a system for one that has it. */
-    private void back(Device d, String id) {
+    /** The install of a local IPSW, whatever system the app is meanwhile. */
+    private void importRunning() {
+        next.setEnabled(false);
+        FirmwareImport.Target t = DownloadService.importing();
+        if (t != null) text(body, getString(R.string.import_firmware, t.profile.system, t.profile.version,
+                t.profile.build, t.device.name), 16, WHITE);
+        text(body, getString(R.string.local_install), 15, WHITE);
+        progress = ui.progress(body, dp(20));
+        progressText = text(body, "", 15, WHITE);
+        progressDetail = text(body, "", 14, GREY);
+        button(body, getString(R.string.local_cancel), v -> DownloadService.pause(this));
+        updateProgress();
+    }
+
+    /** Changes to the installation that was made beside the one the app is now. */
+    private void open(FirmwareImport.Target t) {
         if (DownloadService.running() || switching) return;
         switching = true;
+        DownloadService.imported = null;
         final android.content.Context app = getApplicationContext();
         new Thread(() -> {
             try {
-                Kernel.switchTo(app, d, id);
+                Kernel.switchTo(app, t.device, t.id);
             } catch (java.io.IOException e) {
                 android.util.Log.e("iDroid", "cannot switch the installation", e);
             }

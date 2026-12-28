@@ -17,7 +17,8 @@
     <string name="import_storage">It needs about %1$s, and %2$s are free.</string>
     <string name="import_there">This version is installed already.</string>
     <string name="import_install">Install</string>
-    <string name="import_back">Go back to %1$s %2$s</string>
+    <string name="import_done">%1$s %2$s (%3$s) is installed beside this system.</string>
+    <string name="import_open">Switch to %1$s %2$s</string>
     <string name="installations_title">Installed versions</string>
     <string name="installations_detail">Now %1$s %2$s. Switch, or add one from an IPSW</string>
     <string name="installations_help">Each version is a system of its own, with its own apps, data and settings inside. Switching shuts down the one that runs and keeps all of its data. To delete a version, switch to it first.</string>
