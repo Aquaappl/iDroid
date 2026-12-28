@@ -4,16 +4,17 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -356,19 +357,77 @@ func (s *firmwareSource) finishDescribing(root string) error {
 	return p.save(root)
 }
 
-// installed says whether a root was installed to its end.
-func installed(root string) bool {
-	for _, f := range []string{".system-volume", "private/var/.data-volume"} {
-		if _, err := os.Lstat(filepath.Join(root, f)); err != nil {
-			return false
-		}
+// What says of a directory that it is an install's own, unfinished: there from before the first
+// file is unpacked until the root is complete and flushed. Only such a directory is deleted
+// without being asked about.
+const unfinishedMark = ".idroid-installing"
+
+type rootState int
+
+const (
+	rootAbsent     rootState = iota // nothing there, or an empty directory
+	rootUnfinished                  // an install that did not end
+	rootComplete
+	rootUnknown // files, and nothing that says whose: it may be a system with its data
+)
+
+// stateOf looks at what is where a root goes. What cannot be looked at is an error, never absent.
+func stateOf(root string) (rootState, error) {
+	info, err := os.Lstat(root)
+	if errors.Is(err, fs.ErrNotExist) {
+		return rootAbsent, nil
 	}
-	return true
+	if err != nil {
+		return rootUnknown, err
+	}
+	if !info.IsDir() {
+		return rootUnknown, nil
+	}
+	has := func(name string) bool {
+		_, serr := os.Lstat(filepath.Join(root, name))
+		if serr != nil && !errors.Is(serr, fs.ErrNotExist) {
+			err = errors.Join(err, serr)
+		}
+		return serr == nil
+	}
+	unfinished, system, data := has(unfinishedMark), has(".system-volume"), has("private/var/.data-volume")
+	entries, rerr := os.ReadDir(root)
+	if err = errors.Join(err, rerr); err != nil {
+		return rootUnknown, err
+	}
+	switch {
+	case unfinished:
+		return rootUnfinished, nil
+	case system && data:
+		return rootComplete, nil
+	case len(entries) == 0:
+		return rootAbsent, nil
+	}
+	return rootUnknown, nil
+}
+
+func installed(root string) bool {
+	state, err := stateOf(root)
+	return err == nil && state == rootComplete
+}
+
+// removeUnfinished deletes a directory that is an install's own, and refuses any other.
+func removeUnfinished(dir string) error {
+	state, err := stateOf(dir)
+	if err != nil {
+		return failf(failUnknownRoot, "cannot tell what %s is, and it is left as it is: %w", dir, err)
+	}
+	switch state {
+	case rootAbsent, rootUnfinished:
+		return os.RemoveAll(dir)
+	}
+	return failf(failUnknownRoot, "%s has files that no unfinished install is known to have left. "+
+		"It may be a system with its data, and is left as it is. Move it away, or delete it if nothing in it is needed, and install again", dir)
 }
 
 // rootSwap keeps a working root that is where the new one goes until the new one is complete.
+// It is the installing goroutine's alone.
 type rootSwap struct {
-	sync.Mutex
 	root, previous string
 	kept, done     bool
 }
@@ -380,26 +439,48 @@ func beginRoot(root string) (*rootSwap, error) {
 		// the new one was complete already.
 		if installed(root) {
 			err = os.RemoveAll(s.previous)
-		} else if err = os.RemoveAll(root); err == nil {
+		} else if err = removeUnfinished(root); err == nil {
 			err = os.Rename(s.previous, root)
 		}
 		if err != nil {
 			return nil, err
 		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
 	}
 	if installed(root) {
 		if err := os.Rename(root, s.previous); err != nil {
 			return nil, err
 		}
 		s.kept = true
-		return s, nil
+	} else if err := removeUnfinished(root); err != nil {
+		return nil, err
 	}
-	return s, os.RemoveAll(root)
+	err := os.MkdirAll(root, 0o755)
+	if err == nil {
+		err = os.WriteFile(filepath.Join(root, unfinishedMark), nil, 0o600)
+	}
+	if err != nil {
+		return nil, errors.Join(err, s.rollback())
+	}
+	return s, nil
+}
+
+// complete says that the root is whole and flushed.
+func (s *rootSwap) complete() error {
+	if err := os.Remove(filepath.Join(s.root, unfinishedMark)); err != nil {
+		return err
+	}
+	d, err := os.Open(s.root)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	// The mark must not be back after a restart, when the root has data.
+	return d.Sync()
 }
 
 func (s *rootSwap) commit() error {
-	s.Lock()
-	defer s.Unlock()
 	s.done = true
 	if s.kept {
 		return os.RemoveAll(s.previous)
@@ -407,29 +488,30 @@ func (s *rootSwap) commit() error {
 	return nil
 }
 
-// rollback puts the working root back. What a failed install left where there was none stays,
-// for the next one to start over.
+// rollback puts the working root back, once nothing writes into the new one. What a failed
+// install left where there was none stays, marked, for the next one to start over.
 func (s *rootSwap) rollback() error {
-	s.Lock()
-	defer s.Unlock()
 	if s.done || !s.kept {
 		return nil
 	}
 	s.done = true
 	failed := s.root + ".failed"
-	os.RemoveAll(failed)
+	if err := removeUnfinished(failed); err != nil {
+		return err
+	}
 	if err := os.Rename(s.root, failed); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	if err := os.Rename(s.previous, s.root); err != nil {
 		return err
 	}
-	return os.RemoveAll(failed)
+	return removeUnfinished(failed)
 }
 
 // install makes a root ikernel boots out of the downloaded members, or of an IPSW, in `root`,
 // which must not exist yet or be what an interrupted install left (it is started over). A
 // complete root that is there is kept until the new one is complete, and is back if it fails.
+// A directory that is neither is refused, whatever it lacks.
 func install(args []string) (result error) {
 	fl := flag.NewFlagSet("install", flag.ExitOnError)
 	firmware := fl.String("firmware", "", "directory of the downloaded members")
@@ -442,6 +524,7 @@ func install(args []string) (result error) {
 	board := fl.String("board", "", "with -local-ipsw: the board, where the model has several")
 	variant := fl.String("variant", "", "with -local-ipsw: the BuildIdentity's variant, where it is not the customer's erase install")
 	reportTo := fl.String("report", "", "write how far the install got to this file, whether or not it succeeds")
+	expect := fl.String("expect", "", "with -local-ipsw: the fingerprint of the profile that was confirmed; another firmware is refused")
 	ignoreSpace := fl.Bool("ignore-space", false, "install where there seems to be too little free storage")
 	fl.Parse(args)
 	if *firmware == "" || *root == "" || *ikernel == "" || fl.NArg() != 0 {
@@ -450,10 +533,7 @@ func install(args []string) (result error) {
 
 	progress := newReport()
 	stage, current := msRecognized, ""
-	var reporting sync.Mutex
 	fail := func(err error) {
-		reporting.Lock()
-		defer reporting.Unlock()
 		for _, id := range milestones { // the first that was not reached
 			if !slices.ContainsFunc(progress.Milestones, func(m milestone) bool { return m.ID == id }) {
 				stage = id
@@ -511,8 +591,23 @@ func install(args []string) (result error) {
 		if err != nil {
 			return err
 		}
+		confirmed := func(p *firmwareProfile) error {
+			if *expect == "" || p.Archive.Fingerprint == *expect {
+				return nil
+			}
+			return failf(failChanged, "this is not the firmware that was confirmed: it is now %s %s (%s) for %s (%s)",
+				p.OS.Family, p.OS.Version, p.OS.Build, p.Device.ProductType, p.Device.BoardConfig)
+		}
 		switch {
 		case fw.ota != "" && info.Size() == fw.otaSize:
+			p, err := inspectOTA(source, info.Size())
+			if err == nil {
+				err = confirmed(p)
+			}
+			if err != nil {
+				return err
+			}
+			src.profile = p
 			src.open = func(name string) (*image, error) { return openImageSource(img(name), source, info.Size()) }
 		case ok && fw.ota == "" && info.Size() == fw.ipswSize && *variant == "" &&
 			(*board == "" || strings.Contains(fw.deviceTree, "."+strings.ToLower(*board)+".")):
@@ -521,6 +616,11 @@ func install(args []string) (result error) {
 			if src.open, err = openLocal(source, fw, img, treePath); err == nil {
 				if _, in, ierr := inspectIPSW(source, info.Size(), *device, "", ""); ierr == nil {
 					src.profile = in.Profiles[0]
+					if err := confirmed(src.profile); err != nil {
+						return err
+					}
+				} else if *expect != "" {
+					return failf(failChanged, "this is not the firmware that was confirmed: %w", ierr)
 				} else {
 					fmt.Fprintln(os.Stderr, "fwprep: the IPSW's metadata:", ierr)
 				}
@@ -530,6 +630,9 @@ func install(args []string) (result error) {
 			fallthrough
 		default:
 			if src, err = openArchive(source, *device, *board, *variant, *firmware, treePath, progress); err != nil {
+				return err
+			}
+			if err := confirmed(src.profile); err != nil {
 				return err
 			}
 			fmt.Println("step inspect")
@@ -560,24 +663,18 @@ func install(args []string) (result error) {
 			result = errors.Join(result, swap.rollback())
 		}
 	}()
-	// Asked to stop: the working root, where there was one, is back before the process ends.
+	// Asked to stop: the step under way ends as if it had failed, its writers with it, and the
+	// one way out below reports it and puts the working root back.
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
-	finished := make(chan struct{})
-	defer close(finished)
 	defer signal.Stop(signals)
 	go func() {
 		select {
-		case <-finished:
 		case <-signals:
-			err := failf(failCancelled, "the install was cancelled")
-			fail(err)
-			if err := swap.rollback(); err != nil {
-				fmt.Fprintln(os.Stderr, "fwprep:", err)
-			}
-			fmt.Println("code", failCancelled)
-			fmt.Println("error", err)
-			os.Exit(1)
+			cancel(failf(failCancelled, "the install was cancelled"))
+		case <-ctx.Done():
 		}
 	}()
 
@@ -620,9 +717,13 @@ func install(args []string) (result error) {
 		}
 	}
 	if systemImage == fw.ota {
-		err = extractOTA(im, fw.deviceTree, treePath, *root, otaInstallOptions(*root), progressBytes)
+		opts := otaInstallOptions(*root)
+		opts.cancel = ctx
+		err = extractOTA(im, fw.deviceTree, treePath, *root, opts, progressBytes)
 	} else {
-		err = unpack(im, "", *root, installOptions(*root, true, systemCache), progressBytes)
+		opts := installOptions(*root, true, systemCache)
+		opts.cancel = ctx
+		err = unpack(im, "", *root, opts, progressBytes)
 	}
 	im.Close()
 	if err != nil {
@@ -635,7 +736,9 @@ func install(args []string) (result error) {
 	if fw.cryptexImage != "" {
 		step("cryptex")
 		cryptexRoot, err := unpackCryptex(src, *root, "OS", fw.cryptexImage, mac, func(dir string) extractOptions {
-			return installOptions(dir, false, cryptexCache)
+			opts := installOptions(dir, false, cryptexCache)
+			opts.cancel = ctx
+			return opts
 		}, progressBytes)
 		if err != nil {
 			return fmt.Errorf("OS cryptex: %w", err)
@@ -652,18 +755,24 @@ func install(args []string) (result error) {
 		// has just brought to its end, and a second count from zero would take the
 		// app's bar back. The image is small beside it.
 		if _, err := unpackCryptex(src, *root, "App", fw.appCryptexImage, mac, func(string) extractOptions {
-			return extractOptions{}
+			return extractOptions{cancel: ctx}
 		}, nil); err != nil {
 			return fmt.Errorf("App cryptex: %w", err)
 		}
 	}
 	progress.set(msFilesystem, msReached, "")
 
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	step("cache")
 	if err := patchCache(cacheDir); err != nil {
 		return fmt.Errorf("shared cache: %w", err)
 	}
 
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	step("registry")
 	if err := src.finishDescribing(*root); err != nil {
 		return fmt.Errorf("firmware profile: %w", err)
@@ -678,6 +787,9 @@ func install(args []string) (result error) {
 		return fmt.Errorf("registry: %w", err)
 	}
 
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	step("data")
 	if mac {
 		if err := prepareMacOSData(*root); err != nil {
@@ -687,6 +799,9 @@ func install(args []string) (result error) {
 		if err := prepareData(*root, *ikernel, false, "no"); err != nil {
 			return fmt.Errorf("data volume: %w", err)
 		}
+	}
+	if err := context.Cause(ctx); err != nil {
+		return err
 	}
 	progress.set(msPreparation, msReached, "")
 
@@ -700,6 +815,12 @@ func install(args []string) (result error) {
 	// phone that restarts on its own soon after must not have a root of empty files and
 	// nothing to make it from again.
 	if err := syncRoot(*root); err != nil {
+		return err
+	}
+	if err := context.Cause(ctx); err != nil { // the last moment to stop: from here on it is installed
+		return err
+	}
+	if err := swap.complete(); err != nil {
 		return err
 	}
 	if err := swap.commit(); err != nil {

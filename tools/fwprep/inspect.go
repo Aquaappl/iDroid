@@ -3,6 +3,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"flag"
 	"fmt"
 	"io"
@@ -70,6 +71,35 @@ func inspectIPSW(source io.ReaderAt, size int64, product, board, variant string)
 	return a, in, nil
 }
 
+func isAEA(f io.ReaderAt) bool {
+	var magic [4]byte
+	_, err := f.ReadAt(magic[:], 0)
+	return err == nil && string(magic[:]) == "AEA1"
+}
+
+// inspectOTA describes an update that is one encrypted archive (ota.go). It has no metadata to
+// read without unpacking it, so only the ones in the catalog are known, by their size. Its
+// contents are checked as they are unpacked.
+func inspectOTA(f io.ReaderAt, size int64) (*firmwareProfile, error) {
+	for device, fw := range firmwares {
+		if fw.ota == "" || fw.otaSize != size || !isAEA(f) {
+			continue
+		}
+		head := make([]byte, min(size, 1<<20))
+		if _, err := f.ReadAt(head, 0); err != nil && err != io.EOF {
+			return nil, err
+		}
+		k := knownBuilds[device]
+		p := &firmwareProfile{Schema: profileSchema, OS: profileOS{osFamily(device), k.version, k.build, ""},
+			Device:  profileDevice{ProductType: device},
+			Archive: &profileArchive{Kind: "ota", Size: size, Fingerprint: fmt.Sprintf("%x", sha256.Sum256(head))},
+			Storage: &profileStorage{Unpacked: k.unpacked, Needed: k.unpacked + storageReserve, Exact: true}}
+		p.evaluate(nil)
+		return p, nil
+	}
+	return nil, failf(failUnsupportedForm, "an update archive iDroid does not know: only an IPSW says what it is for")
+}
+
 // probeImages looks into the archive's volumes: what the shared cache is, before anything is
 // unpacked. An AEA image's key comes from Apple's key server, unless keys (a directory) has it.
 func (a *ipsw) probeImages(p *firmwareProfile, keys string) error {
@@ -127,6 +157,22 @@ func inspectCmd(args []string) error {
 	size, err := f.Seek(0, io.SeekEnd)
 	if err != nil {
 		return failf(failInvalidArchive, "the IPSW must be a seekable file: %w", err)
+	}
+	if isAEA(f) {
+		p, err := inspectOTA(f, size)
+		if err == nil && *device != "" && *device != p.Device.ProductType {
+			err = failf(failUnsupportedDev, "the update is for %s, not for %s", p.Device.ProductType, *device)
+		}
+		if err != nil {
+			return err
+		}
+		in := &inspection{Schema: profileSchema, ProductVersion: p.OS.Version, ProductBuildVersion: p.OS.Build,
+			SupportedProductTypes: []string{p.Device.ProductType}, Profiles: []*firmwareProfile{p},
+			BuildIdentities: []buildIdentity{}, Problems: []problem{}, Warnings: []string{}}
+		if *asJSON {
+			return printJSON(in)
+		}
+		return in.print(os.Stdout)
 	}
 	a, in, err := inspectIPSW(f, size, *device, *board, *variant)
 	if err != nil {

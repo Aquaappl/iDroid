@@ -5,6 +5,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -16,10 +17,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	apfs "github.com/blacktop/go-apfs"
+	"github.com/blacktop/go-apfs/types"
 	"github.com/blacktop/go-plist"
 )
 
@@ -45,7 +50,7 @@ type fakeIPSW struct {
 	manifest       []byte   // in place of the made one
 }
 
-const fakeKernel = "Darwin Kernel Version 26.4.1: Mon Jan  5 00:00:00 PST 2026; root:xnu-1.2.3~4/RELEASE_ARM64_T8110"
+const fakeKernel = "Darwin Kernel Version 27.4.1: Mon Jan  5 00:00:00 PST 2026; root:xnu-1.2.3~4/RELEASE_ARM64_T8110"
 
 func treeOf(model, board string) []byte {
 	return encodeDT(&dtNode{props: []dtProp{{name: "name", value: []byte("device-tree\x00")},
@@ -64,12 +69,12 @@ func apfsMark(s string) []byte {
 func fakePhone() *fakeIPSW {
 	m := map[string]string{"OS": "images/a.dmg", "Cryptex1,SystemOS": "images/b.dmg", "Cryptex1,AppOS": "images/c.dmg",
 		"DeviceTree": "Firmware/tree.im4p", "KernelCache": "kernel.bin"}
-	return &fakeIPSW{version: "26.4", build: "23Z999", products: []string{phoneModel},
+	return &fakeIPSW{version: "27.4", build: "24Z999", products: []string{phoneModel},
 		ids: []fakeID{{product: phoneModel, board: "d27ap", variant: "Customer Erase Install (IPSW)", behavior: "Erase",
 			chip: "0x8110", boardID: "0x18", members: m}},
 		files: map[string][]byte{"images/a.dmg": apfsMark("system"), "images/b.dmg": apfsMark("os"), "images/c.dmg": apfsMark("app"),
 			"Firmware/tree.im4p": treeOf(phoneModel, "D27AP"), "kernel.bin": []byte("%s Darwin Kernel Version %d\x00" + fakeKernel + "\x00tail")},
-		restore: map[string]any{"ProductVersion": "26.4", "ProductBuildVersion": "23Z999"}}
+		restore: map[string]any{"ProductVersion": "27.4", "ProductBuildVersion": "24Z999"}}
 }
 
 func (f *fakeIPSW) bytes(t *testing.T) []byte {
@@ -149,7 +154,7 @@ func TestInspectUnknownBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := in.Profiles[0]
-	if p.OS != (profileOS{"iOS", "26.4", "23Z999", fakeKernel}) {
+	if p.OS != (profileOS{"iOS", "27.4", "24Z999", fakeKernel}) {
 		t.Errorf("os %+v", p.OS)
 	}
 	if p.Device.BoardID != 0x18 || p.Device.ChipID != 0x8110 || p.Device.BoardConfig != "d27ap" {
@@ -268,8 +273,8 @@ func TestInspectOptionalAndRequiredMembers(t *testing.T) {
 		{"twice in the archive", func(f *fakeIPSW) { f.extra = []string{"images/a.dmg"} }, failInvalidArchive},
 		{"out of the archive", func(f *fakeIPSW) { f.ids[0].members["OS"] = "../../a.dmg" }, failUnsafePath},
 		{"absolute", func(f *fakeIPSW) { f.ids[0].members["DeviceTree"] = "/etc/passwd" }, failUnsafePath},
-		{"another build in an identity", func(f *fakeIPSW) { f.ids[0].build = "23Z1" }, failInconsistent},
-		{"another build in Restore.plist", func(f *fakeIPSW) { f.restore["ProductBuildVersion"] = "23Z1" }, failInconsistent},
+		{"another build in an identity", func(f *fakeIPSW) { f.ids[0].build = "24Z1" }, failInconsistent},
+		{"another build in Restore.plist", func(f *fakeIPSW) { f.restore["ProductBuildVersion"] = "24Z1" }, failInconsistent},
 		{"not a property list", func(f *fakeIPSW) { f.manifest = []byte("<plist><dict><key>") }, failMetadata},
 		{"a binary one cut short", func(f *fakeIPSW) { f.manifest = []byte("bplist00\xd1\x01") }, failMetadata},
 		{"another type", func(f *fakeIPSW) {
@@ -327,7 +332,7 @@ func TestImageContainers(t *testing.T) {
 
 func TestDarwinRelease(t *testing.T) {
 	for v, want := range map[string]string{
-		fakeKernel: "26.4.1", "": "", "Darwin Kernel Version ": "", darwinPrefix + "27.2: x": "", darwinPrefix + "a.b.c: x": "",
+		fakeKernel: "27.4.1", "": "", "Darwin Kernel Version ": "", darwinPrefix + "27.2: x": "", darwinPrefix + "a.b.c: x": "",
 		darwinPrefix + "27.2.0": "", darwinPrefix + "27.2.0: x\nmachine=y": "", darwinPrefix + "027.2.0: x": "",
 	} {
 		if got := darwinRelease(v); got != want {
@@ -364,14 +369,8 @@ func fakeCache(uuid string, slide uint32) []byte {
 	le.PutUint64(b[0x610:], 0x180000000)
 	le.PutUint16(b[0x618:], 0x10)
 	// Two chained pointers: a signed one, then a plain one with a high byte.
-	next := map[uint32]uint{3: 51, 5: 52}[slide]
-	if next == 0 {
-		return b
-	}
-	le.PutUint64(b[0x4010:], 1<<63|2<<next|0xBEEF<<34>>2<<2&(0xFFFF<<34)|0x1234)
-	if slide == 3 {
-		le.PutUint64(b[0x4020:], 0xAB<<43|0x180005678)
-	} else {
+	if slide == 5 {
+		le.PutUint64(b[0x4010:], 1<<63|2<<52|0x1234)
 		le.PutUint64(b[0x4020:], 0xAB<<34|0x5678)
 	}
 	return b
@@ -401,7 +400,7 @@ func fakeVolumes(t *testing.T, build string, slide uint32) *volumes {
 		}
 		put(dir, name, b)
 	}
-	pl(v.system, systemVersionFile, map[string]any{"ProductName": "iPhone OS", "ProductVersion": "26.4", "ProductBuildVersion": build})
+	pl(v.system, systemVersionFile, map[string]any{"ProductName": "iPhone OS", "ProductVersion": "27.4", "ProductBuildVersion": build})
 	pl(v.system, "System/Library/xpc/launchd.plist", map[string]any{"LaunchDaemons": map[string]any{
 		"/System/Library/LaunchDaemons/org.example.plist": map[string]any{"Label": "org.example"}}})
 	put(v.system, "sbin/launchd", []byte("launchd"))
@@ -477,9 +476,9 @@ func installLocal(t *testing.T, ipsw []byte, root string, more ...string) error 
 }
 
 func TestInstallUnknownBuild(t *testing.T) {
-	for _, slide := range []uint32{3, 5} {
+	for _, slide := range []uint32{5} {
 		t.Run(fmt.Sprintf("slide info v%d", slide), func(t *testing.T) {
-			fakeVolumes(t, "23Z999", slide).mount(t)
+			fakeVolumes(t, "24Z999", slide).mount(t)
 			f := fakePhone()
 			f.deflate = map[string]bool{"images/a.dmg": true} // inflated first
 			root := filepath.Join(t.TempDir(), "root")
@@ -496,7 +495,7 @@ func TestInstallUnknownBuild(t *testing.T) {
 			}
 			// ikernel is told the firmware's own version, and not the phone's it knows.
 			id := readIdentity(root)
-			if id["machine"] != phoneModel || id["os_version"] != "26.4" || id["os_build"] != "23Z999" ||
+			if id["machine"] != phoneModel || id["os_version"] != "27.4" || id["os_build"] != "24Z999" ||
 				id["kern_version"] != fakeKernel || id["panel_width"] != "1170" {
 				t.Errorf("identity %v", id)
 			}
@@ -567,24 +566,24 @@ func TestInstallRefusedLeavesRoot(t *testing.T) {
 		want   failureCode
 		stage  milestoneID
 	}{
-		{"slide info of the future", 9, "23Z999", nil, failUnsupportedForm, msFilesystem},
-		{"a system of another build", 5, "23Z1", nil, failInconsistent, msFilesystem},
-		{"no launchd job cache", 5, "23Z999", func(_ *fakeIPSW, v *volumes) {
+		{"slide info of another kind", 9, "24Z999", nil, failUnsupportedForm, msFilesystem},
+		{"a system of another build", 5, "24Z1", nil, failInconsistent, msFilesystem},
+		{"no launchd job cache", 5, "24Z999", func(_ *fakeIPSW, v *volumes) {
 			os.Remove(filepath.Join(v.system, "System/Library/xpc/launchd.plist"))
 		}, failUnsupportedForm, msFilesystem},
-		{"arm64 cache", 5, "23Z999", func(_ *fakeIPSW, v *volumes) {
+		{"arm64 cache", 5, "24Z999", func(_ *fakeIPSW, v *volumes) {
 			d := filepath.Join(v.cryptex, iosCacheDir)
 			os.Remove(filepath.Join(d, mainCacheFile+".01"))
 			os.Rename(filepath.Join(d, mainCacheFile), filepath.Join(d, "dyld_shared_cache_arm64"))
 		}, failUnsupportedForm, msFilesystem},
-		{"another model's tree", 5, "23Z999", func(f *fakeIPSW, _ *volumes) {
+		{"another model's tree", 5, "24Z999", func(f *fakeIPSW, _ *volumes) {
 			f.files["Firmware/tree.im4p"] = treeOf("iPhone15,2", "D73AP")
 		}, failInconsistent, msFilesystem},
-		{"encrypted image", 5, "23Z999", func(f *fakeIPSW, _ *volumes) {
+		{"encrypted image", 5, "24Z999", func(f *fakeIPSW, _ *volumes) {
 			copy(f.files["images/a.dmg"], "encrcdsa")
 		}, failUnsupportedForm, msHardware},
 		// It fails when it is unpacked: the working root is back.
-		{"unpacking fails", 5, "23Z999", func(_ *fakeIPSW, v *volumes) {
+		{"unpacking fails", 5, "24Z999", func(_ *fakeIPSW, v *volumes) {
 			d := filepath.Join(v.cryptex, iosCacheDir, mainCacheFile+".01")
 			b, _ := os.ReadFile(d)
 			le.PutUint16(b[0x618:], 0x3FFC) // a chain that starts past the mapping's end
@@ -624,6 +623,9 @@ func TestInstallRefusedLeavesRoot(t *testing.T) {
 func TestRootSwap(t *testing.T) {
 	mark := func(root, who string, complete bool) {
 		os.MkdirAll(filepath.Join(root, "private/var"), 0o755)
+		if complete {
+			os.Remove(filepath.Join(root, unfinishedMark))
+		}
 		os.WriteFile(filepath.Join(root, "who"), []byte(who), 0o644)
 		if complete {
 			os.WriteFile(filepath.Join(root, ".system-volume"), nil, 0o644)
@@ -653,38 +655,296 @@ func TestRootSwap(t *testing.T) {
 	}
 }
 
+// Cancelled while files are written, by the real extraction: when install returns nothing writes
+// any more, the old root is as it was, and the failure is reported once.
 func TestInstallCancelled(t *testing.T) {
-	if root := os.Getenv("FWPREP_CANCEL_ROOT"); root != "" {
-		v := fakeVolumes(t, "23Z999", 5)
-		v.mount(t)
-		inner := unpack
-		unpack = func(im *image, from, dest string, opts extractOptions, p func(files, bytes int64)) error {
-			if err := inner(im, from, dest, opts, p); err != nil {
-				return err
-			}
-			syscall.Kill(os.Getpid(), syscall.SIGTERM)
-			time.Sleep(time.Minute)
-			return nil
+	v := fakeVolumes(t, "24Z999", 5)
+	v.mount(t)
+	root, reportTo := workingRoot(t), filepath.Join(t.TempDir(), "report.json")
+	before := treeOfFiles(t, root)
+	var written atomic.Int64
+	var writers atomic.Int32
+	unpack = func(im *image, _, dest string, opts extractOptions, _ func(files, bytes int64)) error {
+		// Many files of many blocks, the signal sent from among them.
+		e := &extractor{extractOptions: opts, first: map[uint64]*fileTarget{}}
+		var wg sync.WaitGroup
+		errs := make(chan error, 8)
+		if err := os.MkdirAll(dest, 0o755); err != nil {
+			return err
 		}
-		installLocal(t, fakePhone().bytes(t), root, "-report", root+"-report.json")
+		for i := range 8 {
+			wg.Go(func() {
+				writers.Add(1)
+				defer writers.Add(-1)
+				errs <- e.file(endlessVolume{&written}, make([]byte, 1<<10), 1, filepath.Join(dest, fmt.Sprint("f", i)))
+			})
+		}
+		for written.Load() < 1<<20 {
+			time.Sleep(time.Millisecond)
+		}
+		syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		wg.Wait()
+		return <-errs
+	}
+	err := installLocal(t, fakePhone().bytes(t), root, "-report", reportTo)
+	if codeOf(err) != failCancelled {
+		t.Fatalf("%v (%s)", err, codeOf(err))
+	}
+	if n := writers.Load(); n != 0 {
+		t.Errorf("%d writers go on", n)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if after := treeOfFiles(t, root); after != before {
+		t.Errorf("the old root was\n%s\nand is\n%s", before, after)
+	}
+	if left, _ := filepath.Glob(root + ".*"); len(left) != 0 {
+		t.Errorf("left %v", left)
+	}
+	var r report
+	b, rerr := os.ReadFile(reportTo)
+	if rerr != nil || json.Unmarshal(b, &r) != nil || r.Failure == nil || r.Failure.Code != failCancelled || r.Failure.Step != "system" {
+		t.Errorf("report %s", b)
+	}
+}
+
+// endlessVolume has one file far larger than any test writes.
+type endlessVolume struct{ written *atomic.Int64 }
+
+func (v endlessVolume) ReadDirID(uint64) ([]apfs.Entry, error) { return nil, nil }
+func (v endlessVolume) Readlink(uint64) (string, error)        { return "", nil }
+func (v endlessVolume) OpenFileID(uint64) (*apfs.File, error) {
+	return &apfs.File{ReaderAt: v, Size: 1 << 40, Mode: 0o644}, nil
+}
+func (v endlessVolume) ReadAt(p []byte, _ int64) (int, error) {
+	v.written.Add(int64(len(p)))
+	return len(p), nil
+}
+
+// manyFiles is a volume of one directory with more files than the workers' queue has room for.
+type manyFiles struct {
+	files int
+	size  int64
+	opens *atomic.Int64
+	at    func(n int64) // called at each file opened
+}
+
+func (v manyFiles) ReadDirID(id uint64) ([]apfs.Entry, error) {
+	var out []apfs.Entry
+	for i := range v.files {
+		out = append(out, apfs.Entry{Name: fmt.Sprintf("f%05d", i), ID: uint64(100 + i), Type: uint16(types.DT_REG)})
+	}
+	return out, nil
+}
+func (v manyFiles) Readlink(uint64) (string, error) { return "", nil }
+func (v manyFiles) OpenFileID(id uint64) (*apfs.File, error) {
+	if v.at != nil {
+		v.at(v.opens.Add(1))
+	}
+	return &apfs.File{ReaderAt: bytes.NewReader(bytes.Repeat([]byte{byte(id)}, int(v.size))), Size: v.size, Mode: 0o644}, nil
+}
+
+// The real workers: everything queued is written when the walk ends first, and once cancelled
+// none of them writes after extractVolume has returned, also while the walk waits for the queue.
+func TestExtractVolume(t *testing.T) {
+	count := func(dir string) (n int, bytes int64) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			info, err := e.Info()
+			if err != nil {
+				t.Fatal(err)
+			}
+			n, bytes = n+1, bytes+info.Size()
+		}
 		return
 	}
+	const files, size = 9000, 100
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	v := manyFiles{files: files, size: size}
+	open := func() (volumeReader, error) { return v, nil }
+	dir := t.TempDir()
+	if err := extractVolume(v, open, 2, dir, extractOptions{cancel: ctx}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if n, b := count(dir); n != files || b != files*size {
+		t.Errorf("%d files of %d bytes, want %d of %d", n, b, files, files*size)
+	}
+
+	why := errors.New("stop")
+	v.opens = new(atomic.Int64)
+	v.at = func(n int64) {
+		if n == 50 {
+			cancel(why)
+		}
+	}
+	dir = t.TempDir()
+	if err := extractVolume(v, open, 2, dir, extractOptions{cancel: ctx}, nil); !errors.Is(err, why) {
+		t.Errorf("cancelled: %v", err)
+	}
+	n, b := count(dir)
+	if n >= files {
+		t.Error("it went on to the end")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n2, b2 := count(dir); n2 != n || b2 != b {
+		t.Errorf("%d files and %d bytes became %d and %d after it returned", n, b, n2, b2)
+	}
+}
+
+func workingRoot(t *testing.T) string {
 	root := filepath.Join(t.TempDir(), "root")
-	for _, f := range []string{".system-volume", "private/var/.data-volume"} {
-		os.MkdirAll(filepath.Join(root, "private/var"), 0o755)
-		os.WriteFile(filepath.Join(root, f), nil, 0o644)
+	for _, f := range []string{".system-volume", "private/var/.data-volume", "private/var/photo", "sbin/launchd"} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(root, f)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, f), []byte("mine"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestInstallCancelled$")
-	cmd.Env = append(os.Environ(), "FWPREP_CANCEL_ROOT="+root)
-	out, err := cmd.Output()
-	if err == nil || !strings.Contains(string(out), "code cancelled\n") {
-		t.Errorf("%v: %s", err, out)
+	return root
+}
+
+func treeOfFiles(t *testing.T, root string) string {
+	t.Helper()
+	var out strings.Builder
+	if err := filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		var b []byte
+		if info.Mode().IsRegular() {
+			b, err = os.ReadFile(p)
+		}
+		rel, _ := filepath.Rel(root, p)
+		fmt.Fprintf(&out, "%s %v %q\n", rel, info.Mode(), b)
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(root, "sbin/launchd")); !installed(root) || err == nil {
-		t.Error("the working root is not back")
+	return out.String()
+}
+
+// A directory with files is deleted only where an unfinished install marked it: a system that
+// lost one of the files that say it is complete keeps its data.
+func TestUnrecognizedRootIsKept(t *testing.T) {
+	for _, lost := range [][]string{{".system-volume"}, {"private/var/.data-volume"}, {".system-volume", "private/var/.data-volume"}} {
+		t.Run(strings.Join(lost, " "), func(t *testing.T) {
+			fakeVolumes(t, "24Z999", 5).mount(t)
+			root := workingRoot(t)
+			for _, f := range lost {
+				if err := os.Remove(filepath.Join(root, f)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := treeOfFiles(t, root)
+			err := installLocal(t, fakePhone().bytes(t), root)
+			if codeOf(err) != failUnknownRoot || !strings.Contains(err.Error(), root) {
+				t.Errorf("%v (%s)", err, codeOf(err))
+			}
+			// Nor where a killed install's previous root would take its place.
+			if err := os.Rename(workingRoot(t), root+".previous"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := beginRoot(root); codeOf(err) != failUnknownRoot {
+				t.Errorf("beside a previous root: %v", err)
+			}
+			if after := treeOfFiles(t, root); after != before {
+				t.Errorf("it was\n%s\nand is\n%s", before, after)
+			}
+			if !installed(root + ".previous") {
+				t.Error("the previous root is lost")
+			}
+		})
 	}
-	if b, _ := os.ReadFile(root + "-report.json"); !bytes.Contains(b, []byte(`"code": "cancelled"`)) {
-		t.Errorf("report %s", b)
+	// What an install left is started over, and an empty directory is no obstacle.
+	for _, name := range []string{unfinishedMark, ""} {
+		fakeVolumes(t, "24Z999", 5).mount(t)
+		root := filepath.Join(t.TempDir(), "root")
+		os.MkdirAll(root, 0o755)
+		if name != "" {
+			os.WriteFile(filepath.Join(root, name), nil, 0o600)
+			os.WriteFile(filepath.Join(root, "half"), nil, 0o600)
+		}
+		if err := installLocal(t, fakePhone().bytes(t), root); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(filepath.Join(root, "half")); err == nil || !installed(root) {
+			t.Error("not started over")
+		}
+	}
+}
+
+// The file is opened again after the user has confirmed what it was: another one behind the same
+// name is refused before anything is written.
+func TestInstallOnlyTheConfirmedFirmware(t *testing.T) {
+	expect := func(f *fakeIPSW) string {
+		in, err := f.inspect(t, "", "", "") // as the app inspects: every device
+		if err != nil {
+			t.Fatal(err)
+		}
+		return in.Profiles[0].Archive.Fingerprint
+	}
+	want := expect(fakePhone())
+	for name, change := range map[string]func(f *fakeIPSW) string{
+		"another build": func(f *fakeIPSW) string {
+			f.build, f.restore = "24Z1000", nil
+			return "24Z1000"
+		},
+		"another image": func(f *fakeIPSW) string { f.files["images/a.dmg"] = apfsMark("system, changed"); return "24Z999" },
+		"another identity": func(f *fakeIPSW) string {
+			f.ids = append([]fakeID{{product: "iPhone99,1", board: "x", chip: "0x1", boardID: "0x1", members: f.ids[0].members}}, f.ids...)
+			return "24Z999"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := fakePhone()
+			build := change(f)
+			fakeVolumes(t, build, 5).mount(t)
+			root := workingRoot(t)
+			before := treeOfFiles(t, root)
+			err := installLocal(t, f.bytes(t), root, "-board", "d27ap", "-expect", want)
+			if codeOf(err) != failChanged || !strings.Contains(err.Error(), build) {
+				t.Errorf("%v (%s)", err, codeOf(err))
+			}
+			if treeOfFiles(t, root) != before {
+				t.Error("the working root changed")
+			}
+		})
+	}
+	fakeVolumes(t, "24Z999", 5).mount(t)
+	if err := installLocal(t, fakePhone().bytes(t), filepath.Join(t.TempDir(), "root"), "-board", "d27ap", "-expect", want); err != nil {
+		t.Errorf("the confirmed one: %v", err)
+	}
+}
+
+// Releases before 27 are out of iDroid's scope; those after are judged by what they have.
+func TestOldestRelease(t *testing.T) {
+	for version, want := range map[string]bool{"26.9": false, "18.7": false, "27.0": true, "27.9.1": true, "28.0": true, "x": false} {
+		f := fakePhone()
+		f.version, f.restore = version, nil
+		in, err := f.inspect(t, phoneModel, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c := in.Profiles[0].Compatibility; c.Installable != want || c.Status == statusVerified {
+			t.Errorf("%s: %+v", version, c)
+		}
+	}
+}
+
+// An update has no metadata to go by: the catalog's is known by its size, any other refused.
+func TestInspectUpdate(t *testing.T) {
+	size := firmwares[tvDevice].otaSize
+	head := bytes.NewReader(append([]byte("AEA1"), make([]byte, 2<<20)...))
+	p, err := inspectOTA(head, size)
+	if err != nil || p.Device.ProductType != tvDevice || !p.Compatibility.Installable || p.Compatibility.Status != statusExperimental {
+		t.Errorf("%+v %v", p, err)
+	}
+	if _, err := inspectOTA(head, size-1); codeOf(err) != failUnsupportedForm {
+		t.Errorf("another update: %v", err)
 	}
 }
 
@@ -788,7 +1048,7 @@ func TestProfileMigration(t *testing.T) {
 
 // A phone's root of another build, from before its identity was written.
 func TestRefreshIdentity(t *testing.T) {
-	for build, want := range map[string]bool{"24B156": false, "23Z999": true} {
+	for build, want := range map[string]bool{"24B156": false, "24Z999": true} {
 		root := fakeVolumes(t, build, 5).system
 		if err := os.MkdirAll(filepath.Join(root, registryDir), 0o755); err != nil {
 			t.Fatal(err)
@@ -804,7 +1064,7 @@ func TestRefreshIdentity(t *testing.T) {
 }
 
 func TestReportKeepsMilestones(t *testing.T) {
-	root := fakeVolumes(t, "23Z999", 5).system
+	root := fakeVolumes(t, "24Z999", 5).system
 	if err := os.MkdirAll(filepath.Join(root, registryDir), 0o755); err != nil {
 		t.Fatal(err)
 	}

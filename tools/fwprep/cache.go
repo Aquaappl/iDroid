@@ -31,8 +31,8 @@ import (
 // signed pointer is the plain pointer. This does once, in place, what the kernel and dyld
 // would do at every boot:
 //
-//   - applies the slide info (v3 or v5) with slide 0: every chained rebase becomes the raw
-//     pointer, the signed ones without their signature (slidePointers);
+//   - applies slide info v5 with slide 0: every chained rebase becomes the raw pointer
+//     (regular: value_add + offset | high8 << 56; auth: value_add + offset, no signature);
 //   - rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in executable mappings (Linux keeps
 //     TPIDRRO_EL0 at zero; ikernel keeps the guest's thread pointer in x18, which Apple's
 //     ABI leaves to the platform). Keep the original instruction sites for ikernel,
@@ -544,34 +544,7 @@ func plainMappings(b []byte) ([]mapping, error) {
 	return out, nil
 }
 
-// slidePointer is what a chained pointer stands for at slide 0, and how many words on the next
-// one of its page is (0: none).
-type slidePointer func(raw, valueAdd uint64) (value, next uint64)
-
-// slidePointers are the pointer formats of arm64e caches, by the version the slide info says it
-// is of (dyld_cache_format.h's layouts). The versions share their header.
-var slidePointers = map[uint32]slidePointer{
-	// dyld_cache_slide_pointer3. Plain: the value's low 43 bits and, above them, its high 8;
-	// signed: an offset of 32 bits. The next one is in bits 51 to 61.
-	3: func(raw, valueAdd uint64) (uint64, uint64) {
-		next := raw >> 51 & 0x7FF
-		if raw>>63 != 0 {
-			return valueAdd + raw&(1<<32-1), next
-		}
-		return raw&(1<<43-1) | raw>>43&0xFF<<56, next
-	},
-	// dyld_cache_slide_pointer5: an offset of 34 bits either way, the next one in bits 52 to 62.
-	5: func(raw, valueAdd uint64) (uint64, uint64) {
-		target, next := raw&(1<<34-1), raw>>52&0x7FF
-		if raw>>63 != 0 {
-			return valueAdd + target, next
-		}
-		return valueAdd + target | raw>>34&0xFF<<56, next
-	},
-}
-
-// applySlide makes a mapping's chained pointers plain ones, at slide 0.
-func applySlide(b []byte, m mapping) (int, error) {
+func applySlideV5(b []byte, m mapping) (int, error) {
 	if m.sfoff > uint64(len(b)) {
 		return 0, fmt.Errorf("slide info out of range (mapping at %#x)", m.addr)
 	}
@@ -580,8 +553,7 @@ func applySlide(b []byte, m mapping) (int, error) {
 		return 0, fmt.Errorf("short slide info (mapping at %#x)", m.addr)
 	}
 	version, pageSize, count := le.Uint32(s), le.Uint32(s[4:]), le.Uint32(s[8:])
-	pointer, ok := slidePointers[version]
-	if !ok {
+	if version != slideFormat {
 		return 0, fmt.Errorf("slide info v%d not handled (mapping at %#x)", version, m.addr)
 	}
 	if uint64(count)*2+24 > uint64(len(s)) {
@@ -610,7 +582,14 @@ func applySlide(b []byte, m mapping) (int, error) {
 		}
 		for {
 			raw := le.Uint64(b[loc:])
-			value, next := pointer(raw, valueAdd)
+			target := raw & (1<<34 - 1)
+			next := (raw >> 52) & 0x7FF
+			var value uint64
+			if raw>>63 != 0 {
+				value = valueAdd + target
+			} else {
+				value = (valueAdd + target) | ((raw>>34)&0xFF)<<56
+			}
 			le.PutUint64(b[loc:], value)
 			fixed++
 			if next == 0 {
@@ -1596,7 +1575,7 @@ func prepareCacheFile(path string, o Options, patch bool) error {
 			if m.sfsize == 0 {
 				continue
 			}
-			if _, err := applySlide(b, m); err != nil {
+			if _, err := applySlideV5(b, m); err != nil {
 				return err
 			}
 		}

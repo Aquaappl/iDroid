@@ -10,6 +10,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"io/fs"
@@ -178,6 +179,7 @@ func writeFileFrom(name string, r io.Reader) error {
 type otaOptions struct {
 	skip       func(rel string) bool   // not to be written
 	afterWrite func(path string) error // once the file is complete, before its other names
+	cancel     context.Context         // as extractOptions'
 }
 
 type otaWriter struct {
@@ -206,6 +208,9 @@ func (w *otaWriter) payload(r io.Reader) error {
 		}
 		if err != nil {
 			return err
+		}
+		if w.cancel != nil && w.cancel.Err() != nil {
+			return context.Cause(w.cancel)
 		}
 		if err := w.entry(a, e); err != nil {
 			return err

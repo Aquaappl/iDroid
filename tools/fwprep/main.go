@@ -110,7 +110,7 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage: fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL]
        fwprep install -local-ipsw -firmware DIR -root DIR -ikernel PATH [-device MODEL] [-board BOARD]
-                      [-variant VARIANT] [-report FILE] [-ignore-space] < IPSW
+                      [-variant VARIANT] [-expect FINGERPRINT] [-report FILE] [-ignore-space] < IPSW
        fwprep inspect [-json] [-device MODEL [-board BOARD] [-variant VARIANT] [-deep]] IPSW
        fwprep profile -root DIR
        fwprep report -root DIR [-boot] [-set MILESTONE=reached|failed[:DETAIL]]...

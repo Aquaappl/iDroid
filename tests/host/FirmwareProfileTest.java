@@ -17,9 +17,10 @@ public final class FirmwareProfileTest {
         check(all.size() == 2, "profiles: " + all.size());
         FirmwareProfile phone = all.get(0), other = all.get(1);
         check(phone.model.equals("iPhone14,7") && phone.board.equals("d27ap"), "device");
-        check(phone.system.equals("iOS") && phone.version.equals("26.4") && phone.build.equals("23Z999"), "system");
+        check(phone.system.equals("iOS") && phone.version.equals("27.4") && phone.build.equals("24Z999"), "system");
         check(phone.installable && phone.status.equals("untested") && !phone.reasons.isEmpty(), "compatibility");
         check(!other.installable && other.status.equals("unsupported"), "an unsupported model");
+        check(phone.fingerprint.length() == 64 && !phone.fingerprint.equals(other.fingerprint), "fingerprint");
         long[] w = phone.weights();
         check(w.length == 5 && w[0] > 0 && w[1] > 0 && phone.needed > w[0] + w[1], "storage");
         try {

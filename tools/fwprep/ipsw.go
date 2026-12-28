@@ -5,6 +5,8 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -46,6 +48,8 @@ const (
 	failUnsupportedForm failureCode = "unsupported-format"
 	failStorage         failureCode = "insufficient-storage"
 	failCancelled       failureCode = "cancelled"
+	failChanged         failureCode = "firmware-changed"
+	failUnknownRoot     failureCode = "unrecognized-root"
 	failOther           failureCode = "failed"
 )
 
@@ -94,6 +98,7 @@ type buildIdentity struct {
 type ipsw struct {
 	source     io.ReaderAt
 	size       int64
+	manifest   [sha256.Size]byte
 	files      map[string][]*zip.File
 	version    string
 	build      string
@@ -209,6 +214,7 @@ func (a *ipsw) readManifest() error {
 	if err != nil {
 		return err
 	}
+	a.manifest = sha256.Sum256(b)
 	var m struct {
 		ProductVersion        string
 		ProductBuildVersion   string
@@ -347,6 +353,22 @@ func (id *buildIdentity) variantRank() int {
 		return 1
 	}
 	return 2
+}
+
+// fingerprint stands for this archive and this choice in it: the manifest, the BuildIdentity, and
+// what the archive's directory says of the members it names (their sizes and checksums). An
+// archive with another build, or another image in it, has another.
+func (a *ipsw) fingerprint(id *buildIdentity) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%x %d %d\n%q %q %q\n", a.manifest, a.size, id.Index, id.ProductType, id.BoardConfig, a.build)
+	for _, c := range []string{componentSystem, componentTree, componentKernel, componentOSCryptex, componentAppCryptex} {
+		fmt.Fprintf(h, "%s %q", c, id.Members[c])
+		for _, f := range a.files[id.Members[c]] {
+			fmt.Fprintf(h, " %d %d %d %08x", f.Method, f.UncompressedSize64, f.CompressedSize64, f.CRC32)
+		}
+		fmt.Fprintln(h)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func (id *buildIdentity) layout() string {

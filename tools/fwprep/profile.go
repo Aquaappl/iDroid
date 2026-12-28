@@ -66,6 +66,7 @@ type profileMember struct {
 type profileArchive struct {
 	Kind        string         `json:"kind"` // "ipsw" or "ota"
 	Size        int64          `json:"size"`
+	Fingerprint string         `json:"fingerprint"` // of the archive and the choice in it: install -expect
 	DeviceTree  *profileMember `json:"deviceTree,omitempty"`
 	System      *profileMember `json:"system,omitempty"`
 	OSCryptex   *profileMember `json:"osCryptex,omitempty"`
@@ -124,7 +125,7 @@ func (a *ipsw) profile(id *buildIdentity, withKernel bool) (*firmwareProfile, er
 		OS:     profileOS{Family: osFamily(id.ProductType), Version: a.version, Build: a.build},
 		Device: profileDevice{id.ProductType, id.BoardConfig, id.BoardID, id.ChipID, id.Variant},
 	}
-	ar := &profileArchive{Kind: "ipsw", Size: a.size}
+	ar := &profileArchive{Kind: "ipsw", Size: a.size, Fingerprint: a.fingerprint(id)}
 	p.Archive = ar
 	for _, m := range []struct {
 		component string

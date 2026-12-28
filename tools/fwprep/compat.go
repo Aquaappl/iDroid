@@ -4,7 +4,7 @@ package main
 
 import (
 	"fmt"
-	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -78,8 +78,13 @@ func knownBuildOf(p *firmwareProfile) *knownBuild {
 // new release adds shows in a boot, so another release is untested, not refused.
 const interfaceDarwin = "27"
 
-// slideFormats are the chained-pointer formats prepareCacheFile rebases (applySlide).
-var slideFormats = []int{3, 5}
+// oldestRelease is the first iOS iDroid is for, and with it the other systems' of that year:
+// its own programs inside the guest (guest/) are built for 27.0, and an older one does not load
+// them. There is no upper end: a later release is judged by what it has.
+const oldestRelease = 27
+
+// slideFormat is the chained-pointer format prepareCacheFile rebases (applySlide).
+const slideFormat = 5
 
 // probed is a firmware's volumes, of images or of a root. cryptex is nil where there is none.
 type probed struct{ system, cryptex volumeView }
@@ -149,6 +154,10 @@ func (p *firmwareProfile) evaluate(r *report) {
 	}
 	known := knownBuildOf(p)
 
+	release, _, _ := strings.Cut(p.OS.Version, ".")
+	n, err := strconv.Atoi(release)
+	add("guest-components", true, is(err == nil && n >= oldestRelease), "iDroid's own programs inside the system need release %d or later", oldestRelease)
+
 	_, panel := panels[p.Device.ProductType]
 	hw := panel || p.Device.ProductType == phoneModel
 	detail := "the device's panel and registry values are known"
@@ -193,7 +202,7 @@ func (p *firmwareProfile) evaluate(r *report) {
 		ok := true
 		for _, v := range c.SlideVersions {
 			// An installed cache has been rebased, whatever its slide info said.
-			ok = ok && (slices.Contains(slideFormats, v) || p.Installation != nil)
+			ok = ok && (v == slideFormat || p.Installation != nil)
 		}
 		add("shared-cache", true, is(ok), "arm64e, %d files, slide info %v", c.Files, c.SlideVersions)
 		if c.Patches == "known" {
@@ -212,15 +221,15 @@ func (p *firmwareProfile) evaluate(r *report) {
 		add("launchd-jobs", true, is(f.JobCache), "launchd's job cache, System/Library/xpc/launchd.plist")
 	}
 
-	release := darwinRelease(p.OS.Kernel)
-	major, _, _ := strings.Cut(release, ".")
+	darwin := darwinRelease(p.OS.Kernel)
+	major, _, _ := strings.Cut(darwin, ".")
 	switch {
 	case known != nil || major == interfaceDarwin:
 		add("kernel-interface", false, present, "Darwin %s, ikernel's own", interfaceDarwin)
 	case major == "":
 		add("kernel-interface", false, unknown, "the firmware's Darwin version is not known")
 	default:
-		add("kernel-interface", false, unknown, "Darwin %s; ikernel implements Darwin %s's interface", release, interfaceDarwin)
+		add("kernel-interface", false, unknown, "Darwin %s; ikernel implements Darwin %s's interface", darwin, interfaceDarwin)
 	}
 	p.Capabilities = caps
 

@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "productVersion": "26.4",
-  "productBuildVersion": "23Z999",
+  "productVersion": "27.4",
+  "productBuildVersion": "24Z999",
   "supportedProductTypes": [
     "iPhone14,7",
     "iPhone15,2"
@@ -11,8 +11,8 @@
       "schema": 1,
       "os": {
         "family": "iOS",
-        "version": "26.4",
-        "build": "23Z999"
+        "version": "27.4",
+        "build": "24Z999"
       },
       "device": {
         "productType": "iPhone14,7",
@@ -24,6 +24,7 @@
       "archive": {
         "kind": "ipsw",
         "size": 1,
+        "fingerprint": "8666e892f896f8557bfbeafb9e42a050cb51a403d533e786a017d71ff76cd8f2",
         "deviceTree": {
           "path": "Firmware/tree.im4p",
           "size": 188,
@@ -59,6 +60,12 @@
         }
       },
       "capabilities": [
+        {
+          "id": "guest-components",
+          "required": true,
+          "state": "present",
+          "detail": "iDroid's own programs inside the system need release 27 or later"
+        },
         {
           "id": "hardware-profile",
           "required": true,
@@ -116,7 +123,7 @@
           "code-patches: not looked at yet",
           "launchd-jobs: not looked at yet",
           "kernel-interface: the firmware's Darwin version is not known",
-          "iOS 26.4 (23Z999) is not a build iDroid has been tested with"
+          "iOS 27.4 (24Z999) is not a build iDroid has been tested with"
         ]
       },
       "storage": {
@@ -130,8 +137,8 @@
       "schema": 1,
       "os": {
         "family": "iOS",
-        "version": "26.4",
-        "build": "23Z999"
+        "version": "27.4",
+        "build": "24Z999"
       },
       "device": {
         "productType": "iPhone15,2",
@@ -143,6 +150,7 @@
       "archive": {
         "kind": "ipsw",
         "size": 1,
+        "fingerprint": "03f826f2e8ab7d214637a0e7af8234f80d401ff6fccdc25e446ef4d2cc3931e1",
         "deviceTree": {
           "path": "Firmware/tree.im4p",
           "size": 188,
@@ -178,6 +186,12 @@
         }
       },
       "capabilities": [
+        {
+          "id": "guest-components",
+          "required": true,
+          "state": "present",
+          "detail": "iDroid's own programs inside the system need release 27 or later"
+        },
         {
           "id": "hardware-profile",
           "required": true,
