@@ -362,6 +362,59 @@ func (s *firmwareSource) finishDescribing(root string) error {
 // without being asked about.
 const unfinishedMark = ".idroid-installing"
 
+// A root that is replaced and the one that replaces it are tied by a token drawn for that
+// install: in the old one before it is moved aside (replacedMark), and in the new one while it
+// is unfinished (unfinishedMark) and from when it is complete until the old one is gone
+// (replacesMark). A directory that merely has the backup's name has no such token.
+const (
+	replacedMark = ".idroid-replaced"
+	replacesMark = ".idroid-replaces"
+)
+
+// tokenIn is the token a mark holds, "" where there is no mark or none in it.
+func tokenIn(dir, mark string) (string, error) {
+	b, err := os.ReadFile(filepath.Join(dir, mark))
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return "", nil
+	}
+	return strings.TrimSpace(string(b)), err
+}
+
+// writeMark puts a mark on the storage, before what goes by it is done.
+func writeMark(dir, mark, token string) error {
+	return errors.Join(writeFileAtomic(filepath.Join(dir, mark), []byte(token+"\n")), syncDir(dir))
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// removeMarked deletes a directory that has a mark, the mark last: what a deletion that is cut
+// short leaves still says whose it is.
+func removeMarked(dir, mark string) error {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.Name() == mark {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+			return err
+		}
+	}
+	return os.RemoveAll(dir)
+}
+
 type rootState int
 
 const (
@@ -419,7 +472,7 @@ func removeUnfinished(dir string) error {
 	}
 	switch state {
 	case rootAbsent, rootUnfinished:
-		return os.RemoveAll(dir)
+		return removeMarked(dir, unfinishedMark)
 	}
 	return failf(failUnknownRoot, "%s has files that no unfinished install is known to have left. "+
 		"It may be a system with its data, and is left as it is. Move it away, or delete it if nothing in it is needed, and install again", dir)
@@ -429,26 +482,72 @@ func removeUnfinished(dir string) error {
 // It is the installing goroutine's alone.
 type rootSwap struct {
 	root, previous string
+	token          string
 	kept, done     bool
+}
+
+// settle ends what a killed install left beside root: its backup is put back, or deleted where
+// the root that replaces it is complete. Either only for a backup that is that install's.
+func (s *rootSwap) settle() error {
+	if _, err := os.Lstat(s.previous); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	state, err := stateOf(s.root)
+	if err != nil {
+		return err
+	}
+	token, err := tokenIn(s.previous, replacedMark)
+	if err != nil {
+		return err
+	}
+	of := token
+	switch state {
+	case rootComplete:
+		of, err = tokenIn(s.root, replacesMark)
+	case rootUnfinished:
+		of, err = tokenIn(s.root, unfinishedMark)
+	case rootUnknown:
+		return removeUnfinished(s.root) // which says so
+	}
+	if err != nil {
+		return err
+	}
+	if token == "" || of != token {
+		return failf(failUnknownRoot, "%s is not known to be a backup that an install made of %s, and is left as it is. "+
+			"It may be a system with its data. Move or rename it, or delete it if nothing in it is needed, and install again", s.previous, s.root)
+	}
+	if state == rootComplete {
+		return removeMarked(s.previous, replacedMark)
+	}
+	if err := removeUnfinished(s.root); err != nil {
+		return err
+	}
+	return s.restore()
+}
+
+func (s *rootSwap) restore() error {
+	if err := os.Rename(s.previous, s.root); err != nil {
+		return err
+	}
+	return os.Remove(filepath.Join(s.root, replacedMark))
 }
 
 func beginRoot(root string) (*rootSwap, error) {
 	s := &rootSwap{root: root, previous: root + ".previous"}
-	if _, err := os.Lstat(s.previous); err == nil {
-		// An install that was killed: the root it was to replace is the working one, unless
-		// the new one was complete already.
-		if installed(root) {
-			err = os.RemoveAll(s.previous)
-		} else if err = removeUnfinished(root); err == nil {
-			err = os.Rename(s.previous, root)
-		}
-		if err != nil {
-			return nil, err
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	if err := s.settle(); err != nil {
 		return nil, err
 	}
+	token, err := randomUUID()
+	if err != nil {
+		return nil, err
+	}
+	s.token = token
 	if installed(root) {
+		if err := writeMark(root, replacedMark, token); err != nil {
+			return nil, err
+		}
 		if err := os.Rename(root, s.previous); err != nil {
 			return nil, err
 		}
@@ -456,9 +555,9 @@ func beginRoot(root string) (*rootSwap, error) {
 	} else if err := removeUnfinished(root); err != nil {
 		return nil, err
 	}
-	err := os.MkdirAll(root, 0o755)
+	err = os.MkdirAll(root, 0o755)
 	if err == nil {
-		err = os.WriteFile(filepath.Join(root, unfinishedMark), nil, 0o600)
+		err = writeMark(root, unfinishedMark, token)
 	}
 	if err != nil {
 		return nil, errors.Join(err, s.rollback())
@@ -466,26 +565,29 @@ func beginRoot(root string) (*rootSwap, error) {
 	return s, nil
 }
 
-// complete says that the root is whole and flushed.
+// complete says that the root is whole and flushed. The mark must not be back after a restart,
+// when the root has data.
 func (s *rootSwap) complete() error {
+	if s.kept {
+		if err := writeMark(s.root, replacesMark, s.token); err != nil {
+			return err
+		}
+	}
 	if err := os.Remove(filepath.Join(s.root, unfinishedMark)); err != nil {
 		return err
 	}
-	d, err := os.Open(s.root)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	// The mark must not be back after a restart, when the root has data.
-	return d.Sync()
+	return syncDir(s.root)
 }
 
 func (s *rootSwap) commit() error {
 	s.done = true
-	if s.kept {
-		return os.RemoveAll(s.previous)
+	if !s.kept {
+		return nil
 	}
-	return nil
+	if err := removeMarked(s.previous, replacedMark); err != nil {
+		return err
+	}
+	return os.Remove(filepath.Join(s.root, replacesMark))
 }
 
 // rollback puts the working root back, once nothing writes into the new one. What a failed
@@ -502,7 +604,7 @@ func (s *rootSwap) rollback() error {
 	if err := os.Rename(s.root, failed); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if err := os.Rename(s.previous, s.root); err != nil {
+	if err := s.restore(); err != nil {
 		return err
 	}
 	return removeUnfinished(failed)

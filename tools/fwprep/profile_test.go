@@ -621,37 +621,100 @@ func TestInstallRefusedLeavesRoot(t *testing.T) {
 
 // A replaced root is the old one until the new one is complete, whenever fwprep is killed.
 func TestRootSwap(t *testing.T) {
-	mark := func(root, who string, complete bool) {
-		os.MkdirAll(filepath.Join(root, "private/var"), 0o755)
-		if complete {
-			os.Remove(filepath.Join(root, unfinishedMark))
+	put := func(root, name, who string) {
+		t.Helper()
+		p := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
 		}
-		os.WriteFile(filepath.Join(root, "who"), []byte(who), 0o644)
-		if complete {
-			os.WriteFile(filepath.Join(root, ".system-volume"), nil, 0o644)
-			os.WriteFile(filepath.Join(root, "private/var/.data-volume"), nil, 0o644)
+		if err := os.WriteFile(p, []byte(who), 0o644); err != nil {
+			t.Fatal(err)
 		}
 	}
-	who := func(root string) string { b, _ := os.ReadFile(filepath.Join(root, "who")); return string(b) }
-	root := filepath.Join(t.TempDir(), "root")
-	mark(root, "old", true)
-	if _, err := beginRoot(root); err != nil { // and killed
+	finish := func(root string) { put(root, ".system-volume", ""); put(root, "private/var/.data-volume", "") }
+	begin := func(root string) *rootSwap {
+		t.Helper()
+		s, err := beginRoot(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	root := workingRoot(t)
+	before := treeOfFiles(t, root)
+
+	begin(root) // and killed, with some of the new one there
+	put(root, "half", "new")
+	s := begin(root)
+	if err := s.rollback(); err != nil || treeOfFiles(t, root) != before {
+		t.Fatalf("not the old root: %v\n%s", err, treeOfFiles(t, root))
+	}
+	// Killed before there was a new directory at all.
+	s = begin(root)
+	os.RemoveAll(root)
+	if err := begin(root).rollback(); err != nil || treeOfFiles(t, root) != before {
+		t.Fatalf("not the old root: %v", err)
+	}
+	// Killed once the new one was complete, before the old one was gone, and in the middle of
+	// deleting it: the new one stands.
+	s = begin(root)
+	put(root, "who", "new")
+	finish(root)
+	if err := s.complete(); err != nil {
 		t.Fatal(err)
 	}
-	mark(root, "partial", false)
-	s, err := beginRoot(root)
-	if err != nil {
+	os.RemoveAll(filepath.Join(s.previous, "sbin"))
+	os.Remove(filepath.Join(s.previous, ".system-volume"))
+	s = begin(root)
+	if err := s.rollback(); err != nil {
 		t.Fatal(err)
 	}
-	if who(s.previous) != "old" {
-		t.Fatalf("the working root is lost: %q", who(s.previous))
+	if b, _ := os.ReadFile(filepath.Join(root, "who")); string(b) != "new" || !installed(root) {
+		t.Errorf("the new root is %q", b)
 	}
-	mark(root, "new", true)
-	if s, err = beginRoot(root); err != nil || who(s.previous) != "new" { // complete, killed before the commit
-		t.Fatalf("%v %q", err, who(s.previous))
+	if left, _ := filepath.Glob(root + ".*"); len(left) != 0 {
+		t.Errorf("left %v", left)
 	}
-	if err := s.rollback(); err != nil || who(root) != "new" {
-		t.Errorf("rollback: %v %q", err, who(root))
+}
+
+// A directory with a backup's name is somebody's until an install's token says otherwise.
+func TestUnrelatedBackupIsKept(t *testing.T) {
+	for name, make := range map[string]func(root, previous string) error{
+		"complete root": func(root, previous string) error { return nil },
+		"complete root, another install's backup": func(root, previous string) error {
+			return errors.Join(writeMark(root, replacesMark, "one"), writeMark(previous, replacedMark, "another"))
+		},
+		"complete root that says nothing, a marked backup": func(root, previous string) error {
+			return writeMark(previous, replacedMark, "one")
+		},
+		"unfinished root": func(root, previous string) error { return writeMark(root, unfinishedMark, "one") },
+		"unfinished root, another install's backup": func(root, previous string) error {
+			return errors.Join(writeMark(root, unfinishedMark, "one"), writeMark(previous, replacedMark, "another"))
+		},
+		"no root": func(root, previous string) error { return os.RemoveAll(root) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			fakeVolumes(t, "24Z999", 5).mount(t)
+			root := workingRoot(t)
+			previous := root + ".previous"
+			if err := os.MkdirAll(previous, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(previous, "sentinel"), []byte("precious"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := make(root, previous); err != nil {
+				t.Fatal(err)
+			}
+			before := treeOfFiles(t, filepath.Dir(root))
+			err := installLocal(t, fakePhone().bytes(t), root)
+			if codeOf(err) != failUnknownRoot || !strings.Contains(err.Error(), previous) {
+				t.Errorf("%v (%s)", err, codeOf(err))
+			}
+			if after := treeOfFiles(t, filepath.Dir(root)); after != before {
+				t.Errorf("it was\n%s\nand is\n%s", before, after)
+			}
+		})
 	}
 }
 
