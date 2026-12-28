@@ -7,13 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	"github.com/blacktop/go-plist"
 )
 
 // The device ikernel answers as (kernel/identity.h), where the root's firmware is not the
-// phone's: the device tree's model, board and target type, the system version of the root,
-// and the panel. A phone's root has no such file, and ikernel answers as it always has.
+// one iDroid was made for: the device tree's model, board and target type, the system and
+// kernel version of the root, and the panel. A root of the phone's known build has no such
+// file, and ikernel answers as it always has; one of another build for the phone has it.
 const identityFile = "identity"
 
 const phoneModel = "iPhone14,7"
@@ -28,6 +27,7 @@ var panels = map[string][3]int{
 	"MacBookAir10,1": {2560, 1600, 227}, // MacBook Air 13" M1
 	// iPad mini (6th generation)
 	"iPad14,1": {1488, 2266, 326}, "iPad14,2": {1488, 2266, 326},
+	phoneModel: {1170, 2532, 460},
 }
 
 // writeIdentity writes or removes the identity beside the registry in dir, which is
@@ -36,7 +36,10 @@ func writeIdentity(dir string, dt *dtNode) error {
 	path := filepath.Join(dir, identityFile)
 	m, _ := dt.prop("model")
 	model := cstr(m)
-	if model == "" || model == phoneModel {
+	root := filepath.Join(dir, "../../../..")
+	sv, svErr := readSystemVersion(dirView{root})
+	if model == "" || model == phoneModel &&
+		(svErr != nil || sv.ProductBuildVersion == "" || sv.ProductBuildVersion == knownBuilds[phoneModel].build) {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -57,19 +60,67 @@ func writeIdentity(dir string, dt *dtNode) error {
 	if strings.HasPrefix(model, "iPad") {
 		lines = append(lines, "hostname=iPad")
 	}
-	var sv struct {
-		ProductVersion      string
-		ProductBuildVersion string
+	if svErr == nil {
+		lines = append(lines, "os_version="+sv.ProductVersion, "os_build="+sv.ProductBuildVersion)
 	}
-	root := filepath.Join(dir, "../../../..")
-	if b, err := os.ReadFile(filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist")); err == nil {
-		if _, err := plist.Unmarshal(b, &sv); err == nil {
-			lines = append(lines, "os_version="+sv.ProductVersion, "os_build="+sv.ProductBuildVersion)
-		}
+	// The kernel's own version string, where the firmware it came with was looked into.
+	if v := rootKernel(root); v != "" {
+		lines = append(lines, "kern_version="+v)
 	}
 	if p, ok := panels[model]; ok {
 		lines = append(lines, fmt.Sprintf("panel_width=%d", p[0]), fmt.Sprintf("panel_height=%d", p[1]),
 			fmt.Sprintf("panel_ppi=%d", p[2]))
 	}
 	return writeFileAtomic(path, []byte(strings.Join(lines, "\n")+"\n"))
+}
+
+// rootKernel is the kernel version string the root's profile keeps, or "".
+func rootKernel(root string) string {
+	if p, err := loadProfile(root); err == nil && darwinRelease(p.OS.Kernel) != "" {
+		return p.OS.Kernel
+	}
+	return ""
+}
+
+// readIdentity is a root's identity file; empty where it has none.
+func readIdentity(root string) map[string]string {
+	id := map[string]string{}
+	b, err := os.ReadFile(filepath.Join(root, registryDir, identityFile))
+	if err != nil {
+		return id
+	}
+	for line := range strings.SplitSeq(string(b), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			id[k] = strings.TrimSpace(v)
+		}
+	}
+	return id
+}
+
+// refreshIdentity writes the identity of a root whose system is not the one its identity says:
+// a phone's root of another build that an older fwprep left without one.
+func refreshIdentity(root string) (bool, error) {
+	dir := filepath.Join(root, registryDir)
+	sv, err := readSystemVersion(dirView{root})
+	if err != nil || sv.ProductBuildVersion == "" {
+		return false, nil // nothing to go by: as it was
+	}
+	id := readIdentity(root)
+	build := id["os_build"]
+	if build == "" {
+		build = knownBuilds[phoneModel].build // ikernel's own
+	}
+	if build == sv.ProductBuildVersion {
+		return false, nil
+	}
+	dt, _, err := readDeviceTree(filepath.Join(dir, registryTree))
+	if err != nil {
+		if id["machine"] != "" {
+			return false, nil
+		}
+		// Neither: the phone's root, of before the tree was kept.
+		dt = &dtNode{props: []dtProp{{name: "model", value: []byte(phoneModel + "\x00")},
+			{name: "compatible", value: []byte("D27AP\x00")}, {name: "target-type", value: []byte("D27\x00")}}}
+	}
+	return true, writeIdentity(dir, dt)
 }

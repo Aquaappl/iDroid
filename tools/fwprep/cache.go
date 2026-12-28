@@ -553,7 +553,7 @@ func applySlideV5(b []byte, m mapping) (int, error) {
 		return 0, fmt.Errorf("short slide info (mapping at %#x)", m.addr)
 	}
 	version, pageSize, count := le.Uint32(s), le.Uint32(s[4:]), le.Uint32(s[8:])
-	if version != 5 {
+	if version != slideFormat {
 		return 0, fmt.Errorf("slide info v%d not handled (mapping at %#x)", version, m.addr)
 	}
 	if uint64(count)*2+24 > uint64(len(s)) {
@@ -941,7 +941,8 @@ var macCodePatches = []codePatch{
 }
 
 // The patches of the caches that have their own, by the UUID in the main file's header;
-// every other cache gets codePatches, which fail on a cache they were not made for.
+// the phone's and the iPad's get codePatches, and so does a cache that has the code they were
+// made for where they expect it (patchesFit). Any other gets none: see selectCodePatches.
 var patchesByCache = map[string][]codePatch{
 	// Apple TV and HomeView use the GPU. Only generic cache preparation applies.
 	"547d8c2fd4093c43925b559e06c4c148": nil, // HomeAccessory17,1 24V669
@@ -987,6 +988,13 @@ func selectCodePatches(dir string) {
 			}
 		}
 	}
+	if id != strings.Repeat("0", 32) && !hasPatches(id) && len(activePatches) > 0 && !patchesFit(dir, activePatches) {
+		// Another release's cache. The patches are instructions for fixed addresses, and one
+		// that seems to fit by itself may be in another function there: none is made. What that
+		// costs is said by the profile (compat.go, code-patches).
+		fmt.Fprintf(os.Stderr, "fwprep: no code patches are known for shared cache %s: it is left with the firmware's own code\n", id)
+		activePatches = nil
+	}
 	if p, ok := patchesByCache[id]; ok {
 		activePatches = p
 		if id == macCacheUUID {
@@ -1002,6 +1010,74 @@ func selectCodePatches(dir string) {
 			replaced.Unlock()
 		}
 	}
+}
+
+// patchesFit says whether the cache in dir has, at every patch's address, the code the patch
+// is for (or the patch itself). All together they tell a cache of the same libraries under
+// another UUID, which any one of them, a few instructions, could not.
+func patchesFit(dir string, patches []codePatch) bool {
+	names, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	fits := map[uint64]bool{}
+	for _, e := range names {
+		if !cacheFileName.MatchString(e.Name()) {
+			continue
+		}
+		f, err := os.Open(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return false
+		}
+		info, err := f.Stat()
+		if err != nil || info.Size() < 0x200 {
+			f.Close()
+			continue
+		}
+		b, err := syscall.Mmap(int(f.Fd()), 0, int(info.Size()), syscall.PROT_READ, syscall.MAP_PRIVATE)
+		f.Close()
+		if err != nil {
+			return false
+		}
+		if maps, err := plainMappings(b); err == nil {
+			for _, p := range patches {
+				for _, m := range maps {
+					if p.addr < m.addr || p.addr >= m.addr+m.size {
+						continue
+					}
+					off, n := m.foff+p.addr-m.addr, uint64(max(len(p.words), len(p.expect)))*4
+					if off+n <= uint64(len(b)) && p.fits(b[off:off+n]) {
+						fits[p.addr] = true
+					}
+				}
+			}
+		}
+		syscall.Munmap(b)
+	}
+	for _, p := range patches {
+		if p.cpuSubcache == "" && !fits[p.addr] {
+			return false
+		}
+	}
+	return true
+}
+
+// fits says whether the code is the patch's, made already or still to be made.
+func (p *codePatch) fits(code []byte) bool {
+	made := true
+	for i, w := range p.words {
+		made = made && le.Uint32(code[i*4:]) == w
+	}
+	if made {
+		return true
+	}
+	for i, w := range p.expect {
+		if le.Uint32(code[i*4:]) != w {
+			return false
+		}
+	}
+	sum := sha256.Sum256(code[:len(p.words)*4])
+	return p.sum == "" || hex.EncodeToString(sum[:]) == p.sum
 }
 
 // What the patches of a cache with a list of its own replaced, by address: the words that

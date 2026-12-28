@@ -1,0 +1,299 @@
+{
+  "schema": 1,
+  "productVersion": "27.4",
+  "productBuildVersion": "24Z999",
+  "supportedProductTypes": [
+    "iPhone14,7",
+    "iPhone15,2"
+  ],
+  "profiles": [
+    {
+      "schema": 1,
+      "os": {
+        "family": "iOS",
+        "version": "27.4",
+        "build": "24Z999"
+      },
+      "device": {
+        "productType": "iPhone14,7",
+        "boardConfig": "d27ap",
+        "boardID": 24,
+        "chipID": 33040,
+        "variant": "Customer Erase Install (IPSW)"
+      },
+      "archive": {
+        "kind": "ipsw",
+        "size": 1,
+        "fingerprint": "8666e892f896f8557bfbeafb9e42a050cb51a403d533e786a017d71ff76cd8f2",
+        "deviceTree": {
+          "path": "Firmware/tree.im4p",
+          "size": 188,
+          "compressedSize": 188,
+          "compression": "stored"
+        },
+        "system": {
+          "path": "images/a.dmg",
+          "size": 4096,
+          "compressedSize": 4096,
+          "compression": "stored",
+          "container": "apfs"
+        },
+        "osCryptex": {
+          "path": "images/b.dmg",
+          "size": 4096,
+          "compressedSize": 4096,
+          "compression": "stored",
+          "container": "apfs"
+        },
+        "appCryptex": {
+          "path": "images/c.dmg",
+          "size": 4096,
+          "compressedSize": 4096,
+          "compression": "stored",
+          "container": "apfs"
+        },
+        "kernelCache": {
+          "path": "kernel.bin",
+          "size": 129,
+          "compressedSize": 129,
+          "compression": "stored"
+        }
+      },
+      "capabilities": [
+        {
+          "id": "guest-components",
+          "required": true,
+          "state": "present",
+          "detail": "iDroid's own programs inside the system need release 27 or later"
+        },
+        {
+          "id": "hardware-profile",
+          "required": true,
+          "state": "present",
+          "detail": "the device's panel and registry values are known"
+        },
+        {
+          "id": "system-image",
+          "required": true,
+          "state": "present",
+          "detail": "apfs, stored"
+        },
+        {
+          "id": "os-cryptex-image",
+          "required": true,
+          "state": "present",
+          "detail": "apfs, stored"
+        },
+        {
+          "id": "app-cryptex-image",
+          "required": false,
+          "state": "present",
+          "detail": "apfs, stored"
+        },
+        {
+          "id": "shared-cache",
+          "required": true,
+          "state": "unknown",
+          "detail": "not looked at yet"
+        },
+        {
+          "id": "code-patches",
+          "required": false,
+          "state": "unknown",
+          "detail": "not looked at yet"
+        },
+        {
+          "id": "launchd-jobs",
+          "required": true,
+          "state": "unknown",
+          "detail": "not looked at yet"
+        },
+        {
+          "id": "kernel-interface",
+          "required": false,
+          "state": "unknown",
+          "detail": "the firmware's Darwin version is not known"
+        }
+      ],
+      "compatibility": {
+        "status": "untested",
+        "installable": true,
+        "reasons": [
+          "shared-cache: not looked at yet",
+          "code-patches: not looked at yet",
+          "launchd-jobs: not looked at yet",
+          "kernel-interface: the firmware's Darwin version is not known",
+          "iOS 27.4 (24Z999) is not a build iDroid has been tested with"
+        ]
+      },
+      "storage": {
+        "unpacked": 31493,
+        "temporary": 0,
+        "needed": 10737449733,
+        "measured": false
+      }
+    },
+    {
+      "schema": 1,
+      "os": {
+        "family": "iOS",
+        "version": "27.4",
+        "build": "24Z999"
+      },
+      "device": {
+        "productType": "iPhone15,2",
+        "boardConfig": "d73ap",
+        "boardID": 24,
+        "chipID": 33040,
+        "variant": "Customer Erase Install (IPSW)"
+      },
+      "archive": {
+        "kind": "ipsw",
+        "size": 1,
+        "fingerprint": "03f826f2e8ab7d214637a0e7af8234f80d401ff6fccdc25e446ef4d2cc3931e1",
+        "deviceTree": {
+          "path": "Firmware/tree.im4p",
+          "size": 188,
+          "compressedSize": 188,
+          "compression": "stored"
+        },
+        "system": {
+          "path": "images/a.dmg",
+          "size": 4096,
+          "compressedSize": 4096,
+          "compression": "stored",
+          "container": "apfs"
+        },
+        "osCryptex": {
+          "path": "images/b.dmg",
+          "size": 4096,
+          "compressedSize": 4096,
+          "compression": "stored",
+          "container": "apfs"
+        },
+        "appCryptex": {
+          "path": "images/c.dmg",
+          "size": 4096,
+          "compressedSize": 4096,
+          "compression": "stored",
+          "container": "apfs"
+        },
+        "kernelCache": {
+          "path": "kernel.bin",
+          "size": 129,
+          "compressedSize": 129,
+          "compression": "stored"
+        }
+      },
+      "capabilities": [
+        {
+          "id": "guest-components",
+          "required": true,
+          "state": "present",
+          "detail": "iDroid's own programs inside the system need release 27 or later"
+        },
+        {
+          "id": "hardware-profile",
+          "required": true,
+          "state": "missing",
+          "detail": "iDroid has no display and registry values for iPhone15,2"
+        },
+        {
+          "id": "system-image",
+          "required": true,
+          "state": "present",
+          "detail": "apfs, stored"
+        },
+        {
+          "id": "os-cryptex-image",
+          "required": true,
+          "state": "present",
+          "detail": "apfs, stored"
+        },
+        {
+          "id": "app-cryptex-image",
+          "required": false,
+          "state": "present",
+          "detail": "apfs, stored"
+        },
+        {
+          "id": "shared-cache",
+          "required": true,
+          "state": "unknown",
+          "detail": "not looked at yet"
+        },
+        {
+          "id": "code-patches",
+          "required": false,
+          "state": "unknown",
+          "detail": "not looked at yet"
+        },
+        {
+          "id": "launchd-jobs",
+          "required": true,
+          "state": "unknown",
+          "detail": "not looked at yet"
+        },
+        {
+          "id": "kernel-interface",
+          "required": false,
+          "state": "unknown",
+          "detail": "the firmware's Darwin version is not known"
+        }
+      ],
+      "compatibility": {
+        "status": "unsupported",
+        "installable": false,
+        "reasons": [
+          "hardware-profile: iDroid has no display and registry values for iPhone15,2",
+          "shared-cache: not looked at yet",
+          "code-patches: not looked at yet",
+          "launchd-jobs: not looked at yet",
+          "kernel-interface: the firmware's Darwin version is not known"
+        ]
+      },
+      "storage": {
+        "unpacked": 31493,
+        "temporary": 0,
+        "needed": 10737449733,
+        "measured": false
+      }
+    }
+  ],
+  "buildIdentities": [
+    {
+      "index": 0,
+      "productType": "iPhone14,7",
+      "boardConfig": "d27ap",
+      "boardID": 24,
+      "chipID": 33040,
+      "variant": "Customer Erase Install (IPSW)",
+      "restoreBehavior": "Erase",
+      "members": {
+        "Cryptex1,AppOS": "images/c.dmg",
+        "Cryptex1,SystemOS": "images/b.dmg",
+        "DeviceTree": "Firmware/tree.im4p",
+        "KernelCache": "kernel.bin",
+        "OS": "images/a.dmg"
+      }
+    },
+    {
+      "index": 1,
+      "productType": "iPhone15,2",
+      "boardConfig": "d73ap",
+      "boardID": 24,
+      "chipID": 33040,
+      "variant": "Customer Erase Install (IPSW)",
+      "restoreBehavior": "Erase",
+      "members": {
+        "Cryptex1,AppOS": "images/c.dmg",
+        "Cryptex1,SystemOS": "images/b.dmg",
+        "DeviceTree": "Firmware/tree.im4p",
+        "KernelCache": "kernel.bin",
+        "OS": "images/a.dmg"
+      }
+    }
+  ],
+  "problems": [],
+  "warnings": []
+}

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="import_hint">Select an IPSW from local storage. iDroid reads what it is for and tells you whether it can install it before anything changes. Small Apple key requests may still be needed.</string>
+    <string name="import_title">IPSW from this phone</string>
+    <string name="import_inspecting">Reading the IPSW…</string>
+    <string name="import_unreadable">This file cannot be used: %1$s</string>
+    <string name="import_not_seekable">Select a file stored on this phone, not one that is streamed from a server.</string>
+    <string name="import_no_device">This firmware is for devices iDroid cannot be: %1$s</string>
+    <string name="import_choose">Choose the device to install</string>
+    <string name="import_firmware">%1$s %2$s (%3$s) for %4$s</string>
+    <string name="import_status_verified">This is a firmware iDroid was made and tested with.</string>
+    <string name="import_status_experimental">This firmware has started before, but support for it is experimental.</string>
+    <string name="import_status_partial">Partly supported. It can be installed, but it is not tested, and some of iDroid\'s fixes do not apply to it. It may not start.</string>
+    <string name="import_status_untested">Not tested. It can be installed, but it may not start.</string>
+    <string name="import_status_unsupported">iDroid cannot install this firmware.</string>
+    <string name="import_storage">It needs about %1$s, and %2$s are free.</string>
+    <string name="import_there">This version is installed already.</string>
+    <string name="import_install">Install</string>
+    <string name="import_done">%1$s %2$s (%3$s) is installed beside this system.</string>
+    <string name="import_open">Switch to %1$s %2$s</string>
+    <string name="installations_title">Installed versions</string>
+    <string name="installations_detail">Now %1$s %2$s. Switch, or add one from an IPSW</string>
+    <string name="installations_help">Each version is a system of its own, with its own apps, data and settings inside. Switching shuts down the one that runs and keeps all of its data. To delete a version, switch to it first.</string>
+    <string name="installations_add">Add from an IPSW…</string>
+</resources>

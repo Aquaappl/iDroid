@@ -67,6 +67,36 @@ static void expect(const std::string& spec, bool want) {
   }
 }
 
+// The kernel's version as an identity file gives it: taken whole or not at all, and the release
+// with it. Each in a process of its own: an identity is read once.
+static void version_case(const char* tmp, const char* line, const char* release, const char* build, bool known) {
+  fflush(stdout);
+  pid_t child = fork();
+  if (child == 0) {
+    char buf[256];
+    snprintf(buf, sizeof buf, "%s/versiontest.XXXXXX", tmp);
+    char* root = mkdtemp(buf);
+    if (!root) _exit(2);
+    std::error_code ec;
+    const std::string caches = std::string(root) + "/System/Library/Caches/idroid";
+    std::filesystem::create_directories(caches, ec);
+    if (FILE* f = fopen((caches + "/identity").c_str(), "w")) {
+      fprintf(f, "machine=iPhone14,7\nboard=D27AP\nos_version=27.4\nos_build=24Z999\n%s\n", line);
+      fclose(f);
+    }
+    path::set_root(root);
+    const auto& id = identity::get();
+    bool ok = identity::phone() && !strcmp(id.os_release, release) && !strcmp(id.os_build, build) &&
+              id.kernel_known == known && strstr(id.kern_version, release) && id.panel_width == 1170;
+    if (!ok) fprintf(stderr, "FAIL %s: release %s, version %s\n", line, id.os_release, id.kern_version);
+    std::filesystem::remove_all(root, ec);
+    _exit(ok ? 0 : 1);
+  }
+  int status = -1;
+  if (child <= 0 || waitpid(child, &status, 0) != child || status != 0) ++failures;
+  else printf("ok kernel version: %.60s\n", line);
+}
+
 int main() {
   const char* tmp = getenv("TMPDIR");
   if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
@@ -184,6 +214,13 @@ int main() {
       printf("ok iPad MobileGestalt cache lifecycle\n");
     }
   }
+
+  version_case(tmp, "kern_version=Darwin Kernel Version 27.4.1: Mon Jan  5 2026; root:xnu-1/RELEASE", "27.4.1", "24Z999", true);
+  version_case(tmp, "", "27.2.0", "24Z999", false);  // not known: ikernel's own
+  version_case(tmp, "kern_version=Darwin Kernel Version 27.4: x", "27.2.0", "24Z999", false);
+  version_case(tmp, "kern_version=Darwin Kernel Version 27..1: x", "27.2.0", "24Z999", false);
+  version_case(tmp, "kern_version=Linux 6.1.0: x", "27.2.0", "24Z999", false);
+  version_case(tmp, ("kern_version=Darwin Kernel Version 27.4.1: " + std::string(300, 'x')).c_str(), "27.2.0", "24Z999", false);
 
   path::set_root(dir);
 

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -208,6 +209,16 @@ type extractOptions struct {
 	// guest's mode where the host's differs (disk images: hfs.go).
 	meta       bool
 	quarantine []byte
+	// cancel ends the extraction as a failure of its own would: every worker is done with its
+	// file, and none writes any more, when extract returns.
+	cancel context.Context
+}
+
+func (o *extractOptions) cancelled() error {
+	if o.cancel == nil {
+		return nil
+	}
+	return context.Cause(o.cancel)
 }
 
 // metaReader is what meta needs of the volume (go-apfs-meta.patch).
@@ -248,6 +259,13 @@ func extract(img *image, from, dest string, opts extractOptions, progress func(f
 	if err != nil {
 		return err
 	}
+	return extractVolume(walker, func() (volumeReader, error) { return img.reader() }, top.ID, dest, opts, progress)
+}
+
+// extractVolume is extract, of a directory by its ID: walker reads the directories, and each
+// worker has a reader of its own.
+func extractVolume(walker volumeReader, open func() (volumeReader, error), top uint64, dest string, opts extractOptions,
+	progress func(files, bytes int64)) error {
 	if err := os.MkdirAll(dest, 0o755); err != nil {
 		return err
 	}
@@ -273,20 +291,26 @@ func extract(img *image, from, dest string, opts extractOptions, progress func(f
 	}
 
 	var wg sync.WaitGroup
-	var failOnce sync.Once
-	var failure error
+	var failing sync.Mutex
+	var failed error
 	stop := make(chan struct{})
 	fail := func(err error) {
-		failOnce.Do(func() {
-			failure = err
+		failing.Lock()
+		defer failing.Unlock()
+		if failed == nil {
+			failed = err
 			close(stop)
-		})
+		}
+	}
+	if opts.cancel != nil {
+		// Also ends a walk that waits for room in the queue.
+		defer context.AfterFunc(opts.cancel, func() { fail(context.Cause(opts.cancel)) })()
 	}
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r, err := img.reader()
+			r, err := open()
 			if err != nil {
 				fail(err)
 				return
@@ -304,12 +328,15 @@ func extract(img *image, from, dest string, opts extractOptions, progress func(f
 			}
 		}()
 	}
-	walkErr := e.dirWalk(walker, top.ID, dest, "", stop, map[uint64]bool{}, 0)
+	walkErr := e.dirWalk(walker, top, dest, "", stop, map[uint64]bool{}, 0)
 	close(e.jobs)
 	wg.Wait()
-	if walkErr != nil && failure == nil {
-		failure = walkErr
+	if walkErr != nil {
+		fail(walkErr) // where a worker failed first, that stands
 	}
+	failing.Lock()
+	failure := failed
+	failing.Unlock()
 	if failure == nil {
 		failure = e.finish()
 	}
@@ -515,6 +542,10 @@ func (e *extractor) file(r volumeReader, buf []byte, id uint64, path string) err
 		return err
 	}
 	for off := int64(0); off < f.Size; {
+		if err := e.cancelled(); err != nil {
+			out.Close()
+			return err
+		}
 		n := min(int64(len(buf)), f.Size-off)
 		got, err := f.ReadAt(buf[:n], off)
 		if err != nil && err != io.EOF {

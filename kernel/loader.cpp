@@ -463,7 +463,7 @@ void restore_metal_compositor() {
   for (const Word& w : kWords) {
     auto* p = reinterpret_cast<uint32_t*>(w.addr);
     if (!vm::range_in_guest(w.addr, 4) || (*p != w.patched && *p != w.original)) {
-      logf("ikernel: the cache's QuartzCore is not the one known: the window server stays on the CPU");
+      logf("ikernel: the cache's QuartzCore is not the one known: its code is left as it is in the cache's file");
       return;
     }
   }

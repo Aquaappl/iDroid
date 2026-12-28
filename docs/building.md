@@ -141,6 +141,10 @@ build/host/fwprep decrypt IMAGE.aea OUT
 build/host/fwprep ota OTA.aea DEST [DEVICETREE]   # the System volume of a full OTA update
 ```
 
+`fwprep inspect firmware.ipsw` says which devices an IPSW is for, and whether iDroid can
+install it, without unpacking it (`-json` for programs). See
+[Firmware versions](version-independence.md).
+
 For a Mac download, **Settings → Apps and files → Extract apps from a DMG**
 uses a separate command. Its first argument is the Mac instance directory,
 the parent of `root`. The second is a filename in `root/Users/darwin/Downloads`.

@@ -36,7 +36,13 @@ void apply(const char* k, const char* v) {
   else if (!strcmp(k, "hostname")) set(g_id.hostname, sizeof g_id.hostname, v);
   else if (!strcmp(k, "os_build")) set(g_id.os_build, sizeof g_id.os_build, v);
   else if (!strcmp(k, "os_version")) set(g_id.os_version, sizeof g_id.os_version, v);
-  else if (!strcmp(k, "kern_version")) set(g_id.kern_version, sizeof g_id.kern_version, v);
+  else if (!strcmp(k, "kern_version")) {
+    char release[sizeof g_id.os_release];
+    if (strlen(v) >= sizeof g_id.kern_version || !darwin_release(v, release, sizeof release)) return;
+    set(g_id.kern_version, sizeof g_id.kern_version, v);
+    set(g_id.os_release, sizeof g_id.os_release, release);
+    g_id.kernel_known = true;
+  }
   else if (!strcmp(k, "panel_width")) g_id.panel_width = static_cast<uint32_t>(atoi(v));
   else if (!strcmp(k, "panel_height")) g_id.panel_height = static_cast<uint32_t>(atoi(v));
   else if (!strcmp(k, "panel_ppi")) g_id.panel_ppi = static_cast<uint32_t>(atoi(v));
@@ -45,6 +51,24 @@ void apply(const char* k, const char* v) {
 }
 
 }  // namespace
+
+bool darwin_release(const char* v, char* out, size_t cap) {
+  static const char kPrefix[] = "Darwin Kernel Version ";
+  if (strncmp(v, kPrefix, sizeof kPrefix - 1) != 0) return false;
+  v += sizeof kPrefix - 1;
+  size_t n = 0;
+  int dots = 0;
+  bool digit = false;
+  for (; v[n] && v[n] != ':'; ++n) {
+    if (v[n] == '.' && digit) ++dots, digit = false;
+    else if (v[n] >= '0' && v[n] <= '9') digit = true;
+    else return false;
+  }
+  if (v[n] != ':' || dots != 2 || !digit || n >= cap) return false;
+  memcpy(out, v, n);
+  out[n] = 0;
+  return true;
+}
 
 const Identity& get() {
   if (g_loaded) return g_id;

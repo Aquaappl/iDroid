@@ -192,12 +192,22 @@ enum Device {
         return null;
     }
 
-    /** Where this device's root, firmware and logs are. */
-    File home(Context c) {
+    /** The device's directory: its first installation, and what says which of them it is now. */
+    File base(Context c) {
         if (subdirectory == null) return c.getFilesDir();
         File d = new File(c.getFilesDir(), subdirectory);
         d.mkdirs();
         return d;
+    }
+
+    /** Where the root, firmware and logs of this device's installation are (Installations). */
+    File home(Context c) {
+        return Installations.home(base(c));
+    }
+
+    /** The same, making no directory. */
+    private File existingHome(Context c) {
+        return Installations.home(subdirectory == null ? c.getFilesDir() : new File(c.getFilesDir(), subdirectory));
     }
 
     /**
@@ -210,8 +220,7 @@ enum Device {
 
     /** Whether this device's firmware is installed (Kernel.hasFirmware, for any device; makes no directory). */
     boolean installed(Context c) {
-        File home = subdirectory == null ? c.getFilesDir() : new File(c.getFilesDir(), subdirectory);
-        return new File(home, "root/sbin/launchd").exists();
+        return Installations.installed(existingHome(c));
     }
 
     /**
@@ -219,12 +228,22 @@ enum Device {
      * which an imported or older root can have apart from {@link #build}; null when unknown.
      */
     String installedBuild(Context c) {
-        File home = subdirectory == null ? c.getFilesDir() : new File(c.getFilesDir(), subdirectory);
+        return systemVersion(existingHome(c), "ProductBuildVersion");
+    }
+
+    /** The version of the system installed, or the one the app would download. */
+    String versionNow(Context c) {
+        String installed = systemVersion(existingHome(c), "ProductVersion");
+        return installed == null ? version : installed;
+    }
+
+    /** A value of the SystemVersion.plist of an installation's root, or null. */
+    static String systemVersion(File home, String key) {
         File plist = new File(home, "root/System/Library/CoreServices/SystemVersion.plist");
         try {
             String xml = new String(java.nio.file.Files.readAllBytes(plist.toPath()), java.nio.charset.StandardCharsets.UTF_8);
             java.util.regex.Matcher m = java.util.regex.Pattern
-                    .compile("<key>ProductBuildVersion</key>\\s*<string>([^<]+)</string>").matcher(xml);
+                    .compile("<key>" + key + "</key>\\s*<string>([^<]+)</string>").matcher(xml);
             return m.find() ? m.group(1).trim() : null;
         } catch (java.io.IOException | RuntimeException e) {
             return null;
