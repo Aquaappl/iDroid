@@ -2,9 +2,11 @@
 
 // Which device the firmware in the root is for: what sysctl and the framebuffer report.
 // fwprep writes it beside the IOKit registry (/System/Library/Caches/idroid/identity, lines
-// of key=value) from the device tree and the root's SystemVersion.plist; a root without
-// the file is the phone's (iPhone14,7 on iOS 27.2.1), as every root was before there was one.
+// of key=value) from the device tree, the root's SystemVersion.plist and the version string of
+// the firmware's kernel; a root without the file is the phone's known build (iPhone14,7 on iOS
+// 27.2.1), as every root was before there was one.
 #pragma once
+#include <cstddef>
 #include <cstdint>
 
 namespace idroid::identity {
@@ -18,12 +20,17 @@ struct Identity {
   char os_version[32] = "27.2.1";       // kern.osproductversion
   char kern_version[192] =
       "Darwin Kernel Version 27.2.0: Tue Oct 13 21:26:30 PDT 2026; root:xnu-13432.42.3~28/RELEASE_ARM64_T8110";
+  char os_release[16] = "27.2.0";       // kern.osrelease, uname -r: kern_version's
+  bool kernel_known = false;            // whether kern_version is the firmware's own
   uint32_t panel_width = 1170, panel_height = 2532, panel_ppi = 460;
   // The architecture subtype reported by hw.cpusubtype and host_info: arm64e (2) on the
   // existing firmwares, arm64e_x1 (12) on an Armv9.5 firmware.
   uint32_t cpu_subtype = 2;
   char boot_args[64] = "";  // kern.bootargs
 };
+
+// The N.N.N of "Darwin Kernel Version N.N.N: ..." into out; false where v is not that.
+bool darwin_release(const char* v, char* out, size_t cap);
 
 // Optional iOS device model identifier override (e.g. "iPhone16,2", "iPad16,6") for this boot.
 bool configure_device_model(const char* model);

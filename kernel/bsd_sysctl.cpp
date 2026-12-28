@@ -149,9 +149,9 @@ const Entry* by_hw_optional_name(const char* n, size_t len) {
 
 const Entry kEntries[] = {
     {"kern.ostype", {1, 1}, [] { return str("Darwin"); }},
-    {"kern.osrelease", {1, 2}, [] { return str("27.2.0"); }},
+    {"kern.osrelease", {1, 2}, [] { return str(identity::get().os_release); }},
     {"kern.osrevision", {1, 3}, [] { return i32(199506); }},
-    {"kern.version", {1, 4}, [] { return str(loader::is_macos()
+    {"kern.version", {1, 4}, [] { return str(loader::is_macos() && !identity::get().kernel_known
         ? "Darwin Kernel Version 27.2.0: Tue Oct 13 21:26:30 PDT 2026; root:xnu-13432.42.3~28/RELEASE_ARM64_T8103"
         : identity::get().kern_version); }},
     {"kern.maxvnodes", {1, 5}, [] { return i32(150000); }},
@@ -168,7 +168,7 @@ const Entry kEntries[] = {
     {"kern.maxfilesperproc", {1, 29}, [] { return i32(10240); }},
     {"kern.maxprocperuid", {1, 30}, [] { return i32(1000); }},
     {"kern.usrstack64", {1, 59}, [] { return i64(0x170000000); }},
-    {"kern.osversion", {1, 65}, [] { return str(loader::is_macos() ? "26B131" : identity::get().os_build); }},
+    {"kern.osversion", {1, 65}, [] { return str(loader::is_macos() && !identity::mac() ? "26B131" : identity::get().os_build); }},
     {"kern.osproductversion", {0}, [] { return str(identity::get().os_version); }},
     {"kern.osproductversioncompat", {0}, [] { return str(identity::get().os_version); }},
     {"kern.osreleasetype", {0}, [] { return str("User"); }},
