@@ -57,16 +57,18 @@ final class FirmwareInstall {
 
     private final Context context;
     private final Uri local;
+    private final FirmwareProfile profile;  // the local IPSW's, or null
     private volatile Process process;
     private volatile boolean stopped;
 
     FirmwareInstall(Context c) {
-        this(c, null);
+        this(c, null, null);
     }
 
-    FirmwareInstall(Context c, Uri local) {
+    FirmwareInstall(Context c, Uri local, FirmwareProfile profile) {
         context = c.getApplicationContext();
         this.local = local;
+        this.profile = profile;
     }
 
     static File staging(Context c) {
@@ -102,7 +104,9 @@ final class FirmwareInstall {
     /** Runs the install to its end; returns whether the root is in place. */
     boolean run() {
         final Device device = Device.current(context);
-        final long[] WEIGHTS = weights = device.installWeights;
+        // A known firmware's were measured; another's are estimated from its images.
+        final long[] WEIGHTS = weights = profile == null || profile.build.equals(device.build)
+                ? device.installWeights : profile.weights();
         status.step = -1;
         status.done = 0;
         status.startedAt = System.nanoTime();
@@ -118,7 +122,9 @@ final class FirmwareInstall {
                     "-firmware", FirmwareDownload.dir(context).getPath(),
                     "-root", staging.getPath(),
                     "-ikernel", libs + "/libikernel.so",
-                    "-device", device.model))
+                    "-device", device.model,
+                    // How far it got and why not further, for the logs (LogShare).
+                    "-report", new File(home, "firmware-report.json").getPath()))
                     .directory(home)
                     .redirectError(new File(home, "fwprep.log"));
             if (fd != null) {
@@ -127,10 +133,15 @@ final class FirmwareInstall {
                 b.command().add("-local-ipsw");
                 b.command().add("-local-ipsw-socket");
                 b.command().add(socketPath.getAbsolutePath());
+                if (profile != null && !profile.board.isEmpty()) {
+                    b.command().add("-board");
+                    b.command().add(profile.board);
+                }
+                if (new File(home, "setup-ignore-space").exists()) b.command().add("-ignore-space");
             }
             process = b.start();
             if (stopped) process.destroyForcibly();
-            if (fd != null && !stopped) sendFirmwareFd(socketPath, fd);
+            if (fd != null && !stopped) sendFirmwareFd(socketPath, fd, process, () -> stopped);
             long base = 0;
             boolean finished = false;
             try (BufferedReader r = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
@@ -160,8 +171,16 @@ final class FirmwareInstall {
             if (exit != 0 || !finished) throw new IOException(lastError != null ? lastError : "fwprep exited with " + exit);
             AndroidFolder.stop(device);
             GuestFiles.cancelAppCryptexBackfill(root);
-            if (root.exists() && !deleteTree(root)) throw new IOException("cannot remove the old " + root);
-            if (!staging.renameTo(root)) throw new IOException("cannot rename " + staging);
+            // The old root goes once the new one is in its place, and is back if that fails.
+            File old = new File(home, "root.old");
+            if (!root.exists() && old.exists() && !old.renameTo(root)) throw new IOException("cannot rename " + old);
+            if (!deleteTree(old)) throw new IOException("cannot remove " + old);
+            if (root.exists() && !root.renameTo(old)) throw new IOException("cannot rename " + root);
+            if (!staging.renameTo(root)) {
+                if (old.exists() && !old.renameTo(root)) Log.e(TAG, "cannot put " + root + " back");
+                throw new IOException("cannot rename " + staging);
+            }
+            deleteTree(old);
             status.done = total();
             status.phase = Phase.DONE;
             Log.i(TAG, "firmware installed");
@@ -180,8 +199,15 @@ final class FirmwareInstall {
             }
             process = null;
             if (socketPath != null) socketPath.delete();
-            if (local != null)
+            if (local != null) {
                 new File(FirmwareDownload.dir(context), device.deviceTree() + ".local").delete();
+                try {
+                    context.getContentResolver().releasePersistableUriPermission(local,
+                            android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (SecurityException e) {
+                    // it was not kept (FirmwareImport)
+                }
+            }
             // fwprep starts again from an empty staging, so what it unpacked is of no use once it
             // fails: free it, or the guide's storage check counts it against the retry.
             if (status.phase != Phase.DONE) deleteTree(staging);
@@ -195,10 +221,11 @@ final class FirmwareInstall {
             String cause = causes[i + 1];
             if (!(cause.startsWith("invalid ") && (cause.endsWith(" HMAC") || cause.contains(" checksum")))
                     && !cause.startsWith("integrity check failed")) continue;
+            // fwprep labels images from a local IPSW with paths in the download's directory.
+            if (local != null && causes[i].startsWith(FirmwareDownload.dir(context).getPath() + "/"))
+                return context.getString(R.string.install_corrupt_local);
             for (String member : device.members) {
                 if (!causes[i].equals(FirmwareDownload.file(context, member).getPath())) continue;
-                // fwprep labels images from a local IPSW with the same path as downloaded images.
-                if (local != null) return context.getString(R.string.install_corrupt_local);
                 return FirmwareDownload.deleteMember(context, member)
                         ? context.getString(R.string.install_corrupt_download) : null;
             }
@@ -207,10 +234,11 @@ final class FirmwareInstall {
     }
 
     // SCM_RIGHTS transfers the already-authorized descriptor without reopening its path.
-    private void sendFirmwareFd(File path, ParcelFileDescriptor fd) throws IOException, InterruptedException {
+    static void sendFirmwareFd(File path, ParcelFileDescriptor fd, Process process,
+                               java.util.function.BooleanSupplier stopped) throws IOException, InterruptedException {
         long deadline = System.nanoTime() + 15_000_000_000L;
         IOException last = null;
-        while (!stopped && process.isAlive() && System.nanoTime() < deadline) {
+        while (!stopped.getAsBoolean() && process.isAlive() && System.nanoTime() < deadline) {
             try (LocalSocket socket = new LocalSocket()) {
                 try {
                     socket.connect(new LocalSocketAddress(path.getAbsolutePath(), LocalSocketAddress.Namespace.FILESYSTEM));

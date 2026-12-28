@@ -186,7 +186,6 @@
     <string name="local_open">Apri IPSW locale</string>
     <string name="local_install">Preparazione da IPSW locale</string>
     <string name="local_cancel">Annulla preparazione</string>
-    <string name="local_hint">Seleziona l’IPSW originale dell’iPhone 14 dallo spazio locale. Piccole richieste di chiavi ad Apple possono essere ancora necessarie.</string>
 
 
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->

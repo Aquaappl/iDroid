@@ -92,7 +92,7 @@ final class Kernel {
         if (shuttingDown || displayFailure() != null) return State.FAILED;
         if (WatchActivity.companion) {
             return WatchActivity.locked(c, () -> {
-                if (!WatchActivity.available(c) || !panelAnswers(new File(c.getFilesDir(), "panel.sock")))
+                if (!WatchActivity.available(c) || !panelAnswers(new File(Device.PHONE.home(c), "panel.sock")))
                     return State.FAILED;
                 return boot(c, false);
             });
@@ -427,6 +427,7 @@ final class Kernel {
             if (repair && !panelPrefs.edit().remove(repairKey).commit())
                 Log.w(TAG, "Cannot clear icon rebuild request");
             ExitReport.watch(c, process);
+            if (device.ios() && program.isEmpty() && !customArgs && !safe) CompatReport.watch(c, boot, process, home);
             activeMacPanelSpec = macPanelSpec;
             saveMacPanelSpec(c, macPanelSpec);
             Log.i(TAG, "booted: " + ikernel);
@@ -610,6 +611,21 @@ final class Kernel {
         });
     }
 
+    /** Makes the app this installation of the device (Installations), a new one where there is none. */
+    static synchronized void switchTo(Context c, Device d, String installation) throws IOException {
+        final IOException[] failure = new IOException[1];
+        WatchActivity.locked(c, () -> {
+            switchLocked(c, d);
+            try {
+                Installations.choose(d.base(c), installation);
+            } catch (IOException e) {
+                failure[0] = e;
+            }
+            return null;
+        });
+        if (failure[0] != null) throw failure[0];
+    }
+
     private static void switchLocked(Context c, Device d) {
         WatchActivity.retire(c);
         synchronized (bootLock) { ++generation; }  // retire even a watcher without a Process
@@ -771,6 +787,16 @@ final class Kernel {
                         .remove(WatchActivity.AUTO_FLOAT).remove(NativeAlarms.ENABLED).apply();
             } else if (d == Device.MAC && name.equals("root")) {
                 IosFiles.rootsChanged(c);
+            }
+        }
+        // An installation of its own goes as a whole, and the device is its first one again.
+        File base = d.base(c);
+        if (moved && !home.equals(base)) {
+            moved = home.renameTo(new File(trash, d.model + "-installation-" + System.nanoTime()));
+            try {
+                Installations.choose(base, "");
+            } catch (IOException e) {
+                Log.w(TAG, "cannot go back to the first installation", e);
             }
         }
         return moved;

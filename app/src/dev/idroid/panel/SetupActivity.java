@@ -800,7 +800,10 @@ public final class SetupActivity extends Activity {
         next.setEnabled(false);
         String total = Setup.bytes(FirmwareDownload.total(this));
         Device device = Device.current(this);
-        text(body, getString(R.string.firmware_body, device.version, device.build, device.name, total, device.system), 16, WHITE);
+        // An installation of another build (Installations): only an IPSW makes it. The download is
+        // the first one's.
+        boolean imported = !Installations.chosen(device.base(this)).isEmpty();
+        if (!imported) text(body, getString(R.string.firmware_body, device.version, device.build, device.name, total, device.system), 16, WHITE);
         offerCleanup();
         if (DownloadService.localRunning()) {
             text(body, getString(R.string.local_install), 15, WHITE);
@@ -815,13 +818,18 @@ public final class SetupActivity extends Activity {
             text(body, FirmwareInstall.status.error, 15, RED);
         if (!DownloadService.running() && !FirmwareDownload.downloaded(this)
                 && FirmwareDownload.have(this) == 0 && Setup.storageOkLocal(this)) {
-            button(body, getString(R.string.local_open), v -> {
-                Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
-                pick.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                startActivityForResult(pick, 42);
-            });
-            text(body, getString(R.string.local_hint), 14, GREY);
+            button(body, getString(R.string.local_open), v -> FirmwareImport.pick(this));
+            text(body, getString(R.string.import_hint), 14, GREY);
         }
+        // A new installation that did not come to be: the others are still there.
+        if (!DownloadService.running()) {
+            java.io.File base = device.base(this);
+            for (String id : Installations.list(base)) {
+                String version = Device.systemVersion(Installations.dir(base, id), "ProductVersion");
+                button(body, getString(R.string.import_back, device.system, version == null ? "?" : version), v -> back(device, id));
+            }
+        }
+        if (imported) return;
         if (DownloadService.installing() || FirmwareDownload.downloaded(this)) {
             // Downloaded: made into the root on this device (FirmwareInstall), which takes minutes.
             item(R.string.firmware_title, getString(R.string.firmware_downloaded), GREEN);
@@ -902,13 +910,29 @@ public final class SetupActivity extends Activity {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request == 42 && result == RESULT_OK && data != null && data.getData() != null
-                && !DownloadService.running() && !Kernel.hasFirmware(this)
-                && !FirmwareDownload.downloaded(this) && FirmwareDownload.have(this) == 0
-                && Setup.storageOkLocal(this)) {
-            DownloadService.startLocal(this, data.getData());
-            main.postDelayed(this::render, 100);
-        }
+        if (request == FirmwareImport.REQUEST && result == RESULT_OK && data != null && data.getData() != null
+                && !DownloadService.running() && !Kernel.hasFirmware(this))
+            FirmwareImport.picked(this, data.getData());
+    }
+
+    /** Leaves an installation without a system for one that has it. */
+    private void back(Device d, String id) {
+        if (DownloadService.running() || switching) return;
+        switching = true;
+        final android.content.Context app = getApplicationContext();
+        new Thread(() -> {
+            try {
+                Kernel.switchTo(app, d, id);
+            } catch (java.io.IOException e) {
+                android.util.Log.e("iDroid", "cannot switch the installation", e);
+            }
+            runOnUiThread(() -> {
+                switching = false;
+                startActivity(new Intent(app, MainActivity.class)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+                finish();
+            });
+        }, "switch installation").start();
     }
 
     private void updateProgress() {

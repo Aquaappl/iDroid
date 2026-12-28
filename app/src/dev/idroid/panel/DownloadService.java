@@ -57,9 +57,12 @@ public final class DownloadService extends Service {
         Toast.makeText(c, R.string.staging_failed, Toast.LENGTH_LONG).show();
     }
     static boolean localRunning() { return localRun; }
+    /** What the local IPSW is, as it was inspected: read by the install that startLocal asks for. */
+    private static volatile FirmwareProfile importing;
     // Started from the guide on screen, so a plain start is allowed; the service then puts itself
     // in the foreground, and a phone that refuses that leaves no foreground owed (see onStartCommand).
-    static void startLocal(Context c, Uri uri) {
+    static void startLocal(Context c, Uri uri, FirmwareProfile profile) {
+        importing = profile;
         c.startService(new Intent(c, DownloadService.class).setAction(START).setData(uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
     }
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -132,7 +135,7 @@ public final class DownloadService extends Service {
                     int notice = clearStaging(intent.getStringExtra("model"));
                     main.post(() -> Toast.makeText(this, notice, Toast.LENGTH_LONG).show());
                 } else if (local != null) {
-                    installing = new FirmwareInstall(this, local);
+                    installing = new FirmwareInstall(this, local, importing);
                     if (!cancelled && !Kernel.hasFirmware(this)) installing.run();
                 } else {
                     if (!FirmwareDownload.downloaded(this)) d.run();

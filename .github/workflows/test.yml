@@ -250,6 +250,7 @@ jobs:
             app/src/dev/idroid/panel/IosFileTree.java tests/host/IosFileTreeTest.java \
             app/src/dev/idroid/panel/SendToAndroidState.java tests/host/SendToAndroidStateTest.java \
             app/src/dev/idroid/panel/FirmwareStaging.java tests/host/FirmwareStagingTest.java \
+            app/src/dev/idroid/panel/Installations.java tests/host/InstallationsTest.java \
             app/src/dev/idroid/panel/AppCrashes.java tests/android/AppCrashesTest.java \
             app/src/dev/idroid/panel/GpuCacheKey.java tests/android/GpuCacheKeyTest.java \
             app/src/dev/idroid/panel/LocalSocketInput.java tests/android/LocalSocketInputTest.java \
@@ -282,7 +283,7 @@ jobs:
                      GamepadRumbleTest GamepadTouchTest \
                      InstallJobsTest MotionAxesTest LocationProvidersTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest PanelOutputTest \
                      VolumeKeysTest RimTouchTest TouchSlotsTest OrientationLockSyncTest IosFileTreeTest SendToAndroidStateTest FirmwareStagingTest \
-                     AppCrashesTest \
+                     AppCrashesTest InstallationsTest \
                      CameraSelectionTest CameraLensGeometryTest CameraFlashTest \
                      PenStateTest \
                      BootStatsTest GpuCacheKeyTest LocalSocketInputTest BootWaitTest CameraYuvTest CameraMeteringTest ExitSummaryTest HapticDetectorTest RichTapWorkerTest NetworkReportTest \
@@ -296,6 +297,13 @@ jobs:
             app/src/dev/idroid/panel/AirDropProvider.java app/src/dev/idroid/panel/GuestAirDrop.java \
             tests/host/AirDropProviderTest.java
           java -cp build/host/airdrop-classes dev.idroid.panel.AirDropProviderTest
+          # With Android's own org.json, which android.jar has only the signatures of.
+          sudo apt-get update -q && sudo apt-get install -y -q libandroid-json-java
+          mkdir -p build/host/json-classes
+          javac --release 8 -encoding UTF-8 -Xlint:-options -cp /usr/share/java/com.android.json.jar -d build/host/json-classes \
+            app/src/dev/idroid/panel/FirmwareProfile.java tests/host/FirmwareProfileTest.java
+          java -cp build/host/json-classes:/usr/share/java/com.android.json.jar dev.idroid.panel.FirmwareProfileTest \
+            tests/host/data/inspect.json
           ANDROID_JAR="$(ls "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)"
           mkdir -p build/host/hidden-classes
           javac --release 8 -encoding UTF-8 -Xlint:-options -cp "$ANDROID_JAR" -d build/host/hidden-classes \
@@ -450,7 +458,7 @@ jobs:
         working-directory: tools/fwprep
         run: |
           ./with-apfs.sh vet ./...
-          ./with-apfs.sh test ./...
+          FWPREP_INSPECT_JSON="$GITHUB_WORKSPACE/tests/host/data/inspect.json" ./with-apfs.sh test ./...
           ./with-apfs.sh test -run '^TestReader' github.com/blacktop/go-apfs
 
   local:

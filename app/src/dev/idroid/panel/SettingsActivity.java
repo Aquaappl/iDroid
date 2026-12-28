@@ -195,7 +195,7 @@ public final class SettingsActivity extends Activity {
         }
         if (resumedOnce && page == Page.HARDWARE && Device.current(this) == Device.PHONE
                 && (micEnabled != MicLink.enabled(this) || cellularGranted != CellularLink.granted(this))) {
-            if (micEnabled != MicLink.enabled(this)) MicLink.prepare(this, getFilesDir());
+            if (micEnabled != MicLink.enabled(this)) MicLink.prepare(this, Device.PHONE.home(this));
             render();
         }
         // The preference listener is unregistered on stop: a routing changed from the panel
@@ -334,6 +334,10 @@ public final class SettingsActivity extends Activity {
     @Override
     protected void onActivityResult(int request, int result, android.content.Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == FirmwareImport.REQUEST) {
+            if (result == RESULT_OK && data != null && data.getData() != null) FirmwareImport.picked(this, data.getData());
+            return;
+        }
         InstallActivity.picked(this, request, result, data);
         AndroidFolder.picked(this, request, result, data);
     }
@@ -1503,9 +1507,11 @@ public final class SettingsActivity extends Activity {
         LinearLayout g = group(null);
         for (Device d : Device.listed()) {
             boolean now = d == current;
-            String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
+            String detail = d.system + " " + d.versionNow(this) + (now ? " · " + getString(R.string.settings_device_current) : "");
             row(g, d.name, detail, v -> { if (!now) switchTo(d); });
         }
+        ui.row(group(null), getString(R.string.installations_title), getString(R.string.installations_detail,
+                current.system, current.versionNow(this)), R.string.installations_help, v -> chooseInstallation(current));
         if ((current == Device.PHONE && current.installed(this)) || current == Device.WATCH) g = group(null);
         if (current == Device.PHONE && current.installed(this))
             row(g, getString(R.string.safe_start), getString(R.string.safe_detail), v -> safeStart());
@@ -3009,6 +3015,47 @@ public final class SettingsActivity extends Activity {
                 .show();
     }
 
+    /** The systems installed for the device, to switch between, and another from an IPSW. */
+    private void chooseInstallation(Device d) {
+        java.io.File base = d.base(this);
+        java.util.List<String> all = Installations.list(base);
+        String chosen = Installations.chosen(base);
+        String[] names = new String[all.size() + 1];
+        for (int i = 0; i < all.size(); i++) {
+            java.io.File home = Installations.dir(base, all.get(i));
+            String version = Device.systemVersion(home, "ProductVersion"), build = Device.systemVersion(home, "ProductBuildVersion");
+            names[i] = d.system + " " + (version == null ? "?" : version) + (build == null ? "" : " (" + build + ")")
+                    + (all.get(i).equals(chosen) ? " · " + getString(R.string.settings_device_current) : "");
+        }
+        names[all.size()] = getString(R.string.installations_add);
+        Dialogs.builder(this).setTitle(getString(R.string.installations_title))
+                .setItems(names, (dialog, which) -> {
+                    if (which == all.size()) FirmwareImport.pick(this);
+                    else if (!all.get(which).equals(chosen)) switchInstallation(d, all.get(which));
+                })
+                .setNegativeButton(android.R.string.cancel, null).show();
+    }
+
+    private void switchInstallation(Device d, String id) {
+        if (DownloadService.running() || Installer.busy() || deleting) {
+            android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        final android.content.Context app = getApplicationContext();
+        new Thread(() -> {
+            try {
+                Kernel.switchTo(app, d, id);
+            } catch (IOException e) {
+                android.util.Log.e("iDroid", "cannot switch the installation", e);
+            }
+            runOnUiThread(() -> {
+                startActivity(new android.content.Intent(app, MainActivity.class)
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
+                finish();
+            });
+        }, "switch installation").start();
+    }
+
     /** Whether a system is being deleted (deleteSystem), on the main thread. */
     private static boolean deleting;
 
@@ -3032,7 +3079,7 @@ public final class SettingsActivity extends Activity {
         String[] names = new String[installed.size()];
         for (int i = 0; i < names.length; i++) {
             Device d = installed.get(i);
-            names[i] = d.name + " · " + d.system + " " + d.version;
+            names[i] = d.name + " · " + d.system + " " + d.versionNow(this);
         }
         Dialogs.builder(this)
                 .setTitle(R.string.settings_delete_system_choose)
