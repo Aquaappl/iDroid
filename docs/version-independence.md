@@ -51,6 +51,10 @@ and is back after a failure, a signal, or a kill (at the next install).
 - *Only its own leftovers are deleted.* `.idroid-installing` is in a root from before the first
   file until it is complete and flushed. A directory with files that has neither that mark nor
   both of a complete root's is left as it is, and the install ends with `unrecognized-root`.
+- *Only its own backup is put back or deleted.* The old root, before it is moved, and the new
+  one hold the same token, drawn for that install (`.idroid-replaced`, `.idroid-installing`,
+  `.idroid-replaces`). A `ROOT.previous` without it is left as it is, and the install ends with
+  `unrecognized-root`.
 - *Only what was confirmed is installed.* `inspect` gives a profile's `archive.fingerprint`: of
   the manifest, the BuildIdentity chosen, the model, board and build, and the sizes and CRCs of
   the members it names. `install -expect` refuses an archive with another
@@ -62,7 +66,11 @@ volume, disk, settings files, sockets and logs. `Installations.java` says which 
 is now, and `Device.home` gives its directory. An import goes straight to its place while the
 app stays the system it is, so there is nothing to put back when it fails, is cancelled, or the
 app is ended. An installation can be chosen only once it has a system. What an import that did
-not end left is deleted by the next one. Android's own settings for the app (its
+not end left is deleted by the next one: by name, only in a directory marked as an import's
+(`importing`), and never where there is a root or a kept one. A root that does not start is
+kept as `root.kept-TIME` when another takes its place, and is back as `root` if the app ended
+between the two renames. A cancelled fwprep is asked to end, has 15 seconds to clean up, and
+has ended before its staging is deleted. Android's own settings for the app (its
 SharedPreferences) are shared by all of them.
 
 ## Status words
